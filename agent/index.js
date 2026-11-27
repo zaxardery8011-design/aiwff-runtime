@@ -3975,8 +3975,29 @@ function startTelegramPolling({ initialDelayMs = 0 } = {}) {
   };
 }
 
+// Host 白名單（防 DNS rebinding）：server 只綁 127.0.0.1，但惡意網域把自己解析到 127.0.0.1 時，
+// 瀏覽器送來的 Host 會是那個網域。只接受本機三種寫法、且 port 要等於這條連線實際連到的 port。
+const ALLOWED_LOOPBACK_HOSTNAMES = new Set(['127.0.0.1', 'localhost', '[::1]']);
+
+function isAllowedHostHeader(hostHeader, localPort) {
+  if (typeof hostHeader !== 'string' || !hostHeader) {
+    return false;
+  }
+  const match = /^(\[[^\]]+\]|[^:]+):(\d+)$/.exec(hostHeader.trim().toLowerCase());
+  if (!match) {
+    return false;
+  }
+  return ALLOWED_LOOPBACK_HOSTNAMES.has(match[1]) && Number(match[2]) === Number(localPort);
+}
+
 async function handleRequest(req, res) {
-  const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+  const localPort = req.socket && req.socket.localPort ? req.socket.localPort : PORT;
+  if (!isAllowedHostHeader(req.headers.host, localPort)) {
+    logStderr('host-check', `rejected ${req.method} ${String(req.url).split('?')[0]} host=${JSON.stringify(req.headers.host || null)}`);
+    sendJson(res, 421, { ok: false, error: 'Host 標頭不在允許清單（只接受 127.0.0.1／localhost／[::1] 加本服務 port）' });
+    return;
+  }
+  const url = new URL(req.url, `http://${req.headers.host}`);
 
   if (req.method === 'GET' && url.searchParams.has('token')) {
     handleLoginLink(req, res, url);
@@ -4333,6 +4354,7 @@ if (require.main === module) {
 
 // 測試用曝面：僅在被 require 時提供純函式，不改變 daemon 執行行為。
 module.exports = {
+  isAllowedHostHeader,
   readUtf8WithinLimit,
   readUtf8Tail,
   loadDotEnv,
