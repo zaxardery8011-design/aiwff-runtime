@@ -61,11 +61,12 @@ test('evil.example 被拒（421）', async () => {
   }
 });
 
-// HTTP/1.1 缺 Host：Node 的 http server 在進 handler 前就回 400（requireHostHeader 預設開）。
-// HTTP/1.0 允許不帶 Host，會走到我們的白名單 → 421。兩條都要是拒絕。
-test('缺 Host 被拒（HTTP/1.1 由 Node 回 400，HTTP/1.0 由白名單回 421）', async () => {
+// HTTP/1.1 缺 Host：新版 Node（requireHostHeader 預設開）在進 handler 前就回 400；
+// Node 18 沒有這道預檢，請求會走到我們的白名單 → 421。兩種都是拒絕，都算過。
+// HTTP/1.0 允許不帶 Host，一律走到白名單 → 421。
+test('缺 Host 被拒（HTTP/1.1 回 400 或 421，HTTP/1.0 由白名單回 421）', async () => {
   const res11 = await requestWithHost(null);
-  assert.equal(res11.status, 400);
+  assert.ok([400, 421].includes(res11.status), `缺 Host 應被拒，實際 ${res11.status}`);
 
   const raw10 = await new Promise((resolve, reject) => {
     const socket = net.connect(port, '127.0.0.1', () => {
