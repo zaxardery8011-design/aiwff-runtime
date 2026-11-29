@@ -1173,6 +1173,7 @@
           <div class="chat-login-notice" id="task-chat-login" role="status" hidden>
             尚未登入，不能對話或建立任務。請到跑 <code>npm run web</code> 的終端機，點「登入 WebUI：」後面那條登入連結；完整登入連結也寫在 <code>data/webui_login_url.txt</code>。
           </div>
+          <div class="chat-login-notice" id="task-chat-unavailable" role="status" hidden></div>
           <div class="chat-input" id="task-chat-input-box">
             <div class="chat-input-row">
               <textarea id="task-chat-text" rows="1" placeholder="輸入訊息… Enter 送出 / Shift+Enter 換行"></textarea>
@@ -1908,7 +1909,7 @@
         box.appendChild(chatMessageNode({ role: 'assistant', text: '…', meta: '等回覆', pending: true }));
       }
       var newButton = byId('chat-new-button');
-      if (newButton) newButton.disabled = state.chatBusy || state.loggedIn === false;
+      if (newButton) newButton.disabled = state.chatBusy || state.loggedIn === false || !!chatUnavailableReason();
       var active = activeTrackedTask();
       if (!state.chatBusy) {
         setChatBadge(active ? ('任務 · ' + statusText(active.status)) : 'IDLE · 待機');
@@ -3065,17 +3066,37 @@
     }
 
     // 登入狀態：只看有沒有有效的 HttpOnly cookie（由終端機印的登入連結換得）。
+    // 送出一定會失敗的情況先講出來、先停用，不讓人打完字才看到錯誤（空字串＝可以送）。
+    function chatUnavailableReason() {
+      if (state.loadError) {
+        return '連不上 runtime 後端（跑 npm run web 的那個程式沒在跑，或已經停了），現在送出只會失敗；後端起來後這裡會自己恢復。';
+      }
+      var settings = state.settings;
+      if (settings && settings.chat_backend === 'unsupported' && settings.chat_mode === 'chat') {
+        return '目前的 worker provider 不支援聊天（AIWFF_MODE=chat 時每則訊息都會失敗）。請改設 AIWFF_MODE=task 讓訊息建成任務，或拿掉 AIWFF_WORKER_PROVIDER 改用 Claude worker；只想試介面可設 MOCK_WORKER=1。';
+      }
+      return '';
+    }
+
     function renderLoginGate() {
       var loggedOut = state.loggedIn === false;
+      var unavailable = chatUnavailableReason();
       var notice = byId('task-chat-login');
       if (notice) notice.hidden = !loggedOut;
+      var unavailableNotice = byId('task-chat-unavailable');
+      if (unavailableNotice) {
+        unavailableNotice.hidden = !unavailable;
+        unavailableNotice.textContent = unavailable;
+      }
+      var blocked = loggedOut || !!unavailable;
       var button = byId('task-chat-send');
-      if (button) button.disabled = loggedOut || state.chatBusy;
+      if (button) button.disabled = blocked || state.chatBusy;
       var input = byId('task-chat-text');
-      if (input) input.disabled = loggedOut;
+      if (input) input.disabled = blocked;
       var newButton = byId('chat-new-button');
-      if (newButton) newButton.disabled = loggedOut || state.chatBusy;
+      if (newButton) newButton.disabled = blocked || state.chatBusy;
       if (loggedOut && !state.chatBusy) setChatBadge('未登入 · 停用');
+      else if (unavailable && !state.chatBusy) setChatBadge('無法對話 · 停用');
     }
 
     async function refreshSession() {
@@ -3093,7 +3114,7 @@
       var input = byId('task-chat-text');
       var button = byId('task-chat-send');
       var fromInput = !!(options && options.fromInput);
-      if (!text || state.chatBusy || state.loggedIn === false) return;
+      if (!text || state.chatBusy || state.loggedIn === false || chatUnavailableReason()) return;
       var botId = state.currentBotId;
       var conversationId = currentConversationId();
       state.chatBusy = true;

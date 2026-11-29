@@ -418,6 +418,7 @@ test('/api/doctor 與 /api/settings 顯示目前聊天模式；值不認得時�
   process.env.AIWFF_MODE = 'chat';
   const settings = await request(port, 'GET', '/api/settings');
   assert.equal(settings.json.chat_mode, 'chat');
+  assert.equal(settings.json.chat_backend, 'mock', 'MOCK_WORKER 下聊天可用，WebUI 不停用聊天框');
 });
 
 test('Claude 聊天參數：無工具、單輪、不吃 bypass，cwd 不在 repo 裡，也不建任務（假 CLI）', async () => {
@@ -506,6 +507,9 @@ test('審查 F2：agy provider 沒設 AIWFF_MODE 時是 task（一般訊息建�
   assert.equal(checkBoth.ok, false, JSON.stringify(checkBoth));
   assert.match(checkBoth.detail, /不支援聊天/);
   assert.equal(doctorBoth.json.ok, false);
+  // WebUI 靠 settings 的 chat_backend 判斷聊天框要不要先停用。
+  const settings = await request(port, 'GET', '/api/settings');
+  assert.equal(settings.json.chat_backend, 'unsupported');
 });
 
 test('審查 F3：8000 字上限只管聊天；/task 長指令照樣建任務', async () => {
@@ -698,6 +702,43 @@ test('webui 對話框：送 POST /api/chat；「你好」顯示回答不建任�
   assert.equal(Object.keys(ui.context.state.chatTasks).length, 1);
   assert.equal(taskFileNames().length, before + 1);
   await waitForTaskStatus(Object.keys(ui.context.state.chatTasks)[0], ['done', 'failed', 'blocked']);
+});
+
+test('webui 對話框：provider 不能聊天或連不上後端時先停用並寫原因，不送出；mock 照常可送', async () => {
+  const calls = [];
+  const ui = loadWebui(calls);
+  const input = ui.document.getElementById('task-chat-text');
+  const send = ui.document.getElementById('task-chat-send');
+  const notice = ui.document.getElementById('task-chat-unavailable');
+  ui.context.state.loggedIn = true;
+
+  ui.context.state.settings = { chat_mode: 'chat', chat_backend: 'unsupported' };
+  ui.context.renderLoginGate();
+  assert.equal(send.disabled, true);
+  assert.equal(input.disabled, true);
+  assert.equal(notice.hidden, false);
+  assert.match(notice.textContent, /不支援聊天/);
+  assert.match(notice.textContent, /AIWFF_MODE=task/);
+  input.value = '你好';
+  await ui.context.sendChatTask();
+  assert.ok(!calls.some((call) => call.method === 'POST'), '停用時不能送出');
+
+  ui.context.state.settings = { chat_mode: 'chat', chat_backend: 'mock' };
+  ui.context.state.loadError = { ms: Date.now(), message: 'fetch failed' };
+  ui.context.renderLoginGate();
+  assert.equal(send.disabled, true);
+  assert.match(notice.textContent, /連不上 runtime 後端/);
+
+  // 負向對照：mock 可聊天、task 模式下 agy 也不停用（訊息會建成任務）。
+  ui.context.state.loadError = null;
+  ui.context.renderLoginGate();
+  assert.equal(send.disabled, false);
+  assert.equal(input.disabled, false);
+  assert.equal(notice.hidden, true);
+  ui.context.state.settings = { chat_mode: 'task', chat_backend: 'unsupported' };
+  ui.context.renderLoginGate();
+  assert.equal(send.disabled, false);
+  assert.equal(notice.hidden, true);
 });
 
 // 對話記憶（J1）：這支測試的 TG 與 webui 入口會帶對話 id，對話檔一律寫到系統暫存目錄，結束時清掉。
