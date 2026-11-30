@@ -1055,6 +1055,8 @@ function getSettingsSnapshot() {
     port: PORT,
     worker_mode: runtimeWorkerMode(),
     chat_mode: runtimeChatMode(),
+    // WebUI 用這個判斷聊天框要不要先停用：unsupported＝這個 provider 沒有聊天路徑。
+    chat_backend: chatBackend(),
     confirm_auto_task: confirmAutoTaskEnabled(),
     bots: botsSettingsSnapshot(),
     default_worker_timeout_sec: DEFAULT_WORKER_TIMEOUT_SEC,
