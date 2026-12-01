@@ -122,6 +122,10 @@ test('未登入 POST /api/tasks → 401', async () => {
     });
     assert.equal(response.status, 401);
     assert.match(response.json.error, /token/i);
+    // body 要寫明登入方式與完整連結檔位置，且不能把 token 帶出來。
+    assert.match(response.json.error, /npm run web/);
+    assert.match(response.json.error, /data\/webui_login_url\.txt/);
+    assert.ok(!response.json.error.includes(FIXED_TOKEN), response.json.error);
 
     const session = await request(port, 'GET', '/api/session');
     assert.equal(session.status, 200);

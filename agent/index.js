@@ -529,13 +529,19 @@ function sameOriginWriteRequest(req) {
   return true;
 }
 
+// 401 回應 body 直接寫明怎麼登入、完整連結放哪，免得使用者只看到「token 錯」不知道下一步。
+// 只寫相對路徑，不帶 token、不帶本機絕對路徑。
+const LOGIN_HINT =
+  'To log in, open the login link printed in the terminal running `npm run web`; ' +
+  'the full link is also saved in data/webui_login_url.txt.';
+
 function verifyWriteAccess(req) {
   const configuredToken = runtimeToken;
   if (!configuredToken) {
-    return { ok: false, status: 401, error: 'AIWFF_RUNTIME_TOKEN is required for write requests' };
+    return { ok: false, status: 401, error: `AIWFF_RUNTIME_TOKEN is required for write requests. ${LOGIN_HINT}` };
   }
   if (!timingSafeStringEqual(getRequestToken(req), configuredToken)) {
-    return { ok: false, status: 401, error: 'Missing or invalid runtime token' };
+    return { ok: false, status: 401, error: `Missing or invalid runtime token. ${LOGIN_HINT}` };
   }
   if (!sameOriginWriteRequest(req)) {
     return { ok: false, status: 403, error: 'Cross-origin write request rejected' };
@@ -546,7 +552,7 @@ function verifyWriteAccess(req) {
 // 需要 token 的讀取（目前只有任務產出內容）：同 getRequestToken 三種來源；GET 不做 Origin 檢查。
 function verifyReadAccess(req) {
   if (!hasValidRuntimeToken(getRequestToken(req))) {
-    return { ok: false, status: 401, error: 'Missing or invalid runtime token' };
+    return { ok: false, status: 401, error: `Missing or invalid runtime token. ${LOGIN_HINT}` };
   }
   return { ok: true };
 }
