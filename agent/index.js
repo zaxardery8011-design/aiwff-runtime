@@ -141,7 +141,8 @@ function isSafeTaskId(taskId) {
 }
 
 function readJsonFile(filePath) {
-  return JSON.parse(fs.readFileSync(filePath, 'utf8'));
+  // 記事本 / PowerShell 5.1 存的 UTF-8 常帶 BOM，JSON.parse 不吃開頭的 U+FEFF。
+  return JSON.parse(fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, ''));
 }
 
 function readTextFileIfExists(filePath) {
