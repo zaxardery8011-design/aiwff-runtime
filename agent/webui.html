@@ -2300,9 +2300,16 @@
       }
     }
 
+    // 任務清單是空的時候，多給一句下一步和 README 連結，第一次打開的人才知道從哪開始。
+    var TASKS_EMPTY_DOCS_URL = 'https://github.com/zaxardery8011-design/aiwff-runtime/blob/master/README.zh-TW.md#聊天和任務接成一條線';
+    function emptyTasksHtml() {
+      return '<div class="empty" data-empty-tasks="1">目前沒有任務。<br>下一步：到「對話 / 新任務」分頁輸入 <code>/task</code> 加上要做的事，就會建立第一個任務。' +
+        '<br><a href="' + TASKS_EMPTY_DOCS_URL + '" target="_blank" rel="noopener noreferrer">看 README：聊天和任務怎麼接</a></div>';
+    }
+
     function renderTasks() {
       var tasks = sortedTasks();
-      setTaskListHtml('tasks-list', tasks.length ? tasks.map(taskRow).join('') : empty('目前沒有任務'));
+      setTaskListHtml('tasks-list', tasks.length ? tasks.map(taskRow).join('') : emptyTasksHtml());
     }
 
     function renderEvents() {
