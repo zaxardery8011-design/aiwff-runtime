@@ -64,11 +64,40 @@ function envFlagValue(value) {
 // text 模式的三項檢查原本只回 boolean／狀態字串，失敗原因印完就只活在那一行 stdout 上。
 // 紅燈要落存「為什麼紅」就得先留得住原因，所以這三支改回 { ok/status, detail }，
 // 印出來的字面一個字都沒變，多出來的只是給 recordHealthRun 用的 detail。
+// 只看大版本 >= 18 會讓同一條版本線上很舊的 patch（例如 v20.0.0）也拿到綠燈。
+// 這裡按版本線列一個 patch 下限，低於下限只 WARN、不翻紅：舊 patch 通常還跑得動，
+// 擋掉它會讓原本能跑的人直接卡關；但要讓讀的人知道「建議升級」。
+// 表外的版本線（例如更新的大版本）不判，也不 warn。下限要隨上游 release 手動更新。
+const NODE_PATCH_FLOORS = {
+  18: '18.20.6',
+  20: '20.18.2',
+  22: '22.13.1',
+};
+
+function compareVersions(a, b) {
+  const pa = String(a).split('.').map(Number);
+  const pb = String(b).split('.').map(Number);
+  for (let i = 0; i < 3; i += 1) {
+    const diff = (pa[i] || 0) - (pb[i] || 0);
+    if (diff !== 0) return diff;
+  }
+  return 0;
+}
+
+function nodePatchFloorWarning(version) {
+  const clean = String(version).replace(/^v/, '');
+  const floor = NODE_PATCH_FLOORS[Number(clean.split('.')[0])];
+  if (!floor || compareVersions(clean, floor) >= 0) return null;
+  return `Node.js v${clean} is below the recommended patch floor v${floor} for this release line; consider upgrading`;
+}
+
 function checkNodeVersionText() {
   const major = Number(process.versions.node.split('.')[0]);
   if (major >= 18) {
     const detail = `Node.js version ${process.version} >= 18`;
     console.log(`PASS ${detail}`);
+    const warning = nodePatchFloorWarning(process.versions.node);
+    if (warning) console.log(`WARN ${warning}`);
     return { ok: true, detail };
   }
   const detail = `Node.js version ${process.version} is below 18`;
@@ -351,9 +380,14 @@ async function runJsonDoctor() {
   const claude = commandVersion(claudeCmd);
   const port = await probePort(PORT);
   const nodeMajor = Number(process.versions.node.split('.')[0]);
+  const nodeWarning = nodeMajor >= 18 ? nodePatchFloorWarning(process.versions.node) : null;
 
   const checks = [
-    makeCheck('node_version', nodeMajor >= 18, `${process.version} ${nodeMajor >= 18 ? '>=' : '<'} 18`),
+    makeCheck(
+      'node_version',
+      nodeMajor >= 18,
+      `${process.version} ${nodeMajor >= 18 ? '>=' : '<'} 18${nodeWarning ? ` (warn: ${nodeWarning})` : ''}`,
+    ),
     makeCheck('npm_available', npm.ok, npm.detail),
     makeCheck('git_available', git.ok, git.detail),
     makeCheck('port_available', port.ok, port.detail),
@@ -442,7 +476,9 @@ async function main() {
   await runTextDoctor();
 }
 
-main().catch((error) => {
+module.exports = { nodePatchFloorWarning, NODE_PATCH_FLOORS };
+
+if (require.main === module) main().catch((error) => {
   // 崩掉是最紅的紅燈，卻也是最容易只留下一個 exit code 的一種：把它一起落存。
   // 這條路徑跑了哪幾項檢查無從得知，coverage 就誠實留 null，不要編一個分母出來。
   recordHealthRun({

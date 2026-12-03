@@ -1601,6 +1601,17 @@ function readDoctorCoverage(output) {
   };
 }
 
+test('doctor node patch floor: below the line floor warns, at/above or unlisted line stays silent', () => {
+  const { nodePatchFloorWarning, NODE_PATCH_FLOORS } = require(DOCTOR_SCRIPT);
+  assert.match(nodePatchFloorWarning('v20.0.0'), /below the recommended patch floor v20\.18\.2/);
+  assert.match(nodePatchFloorWarning('22.9.0'), /v22\.13\.1/);
+  for (const floor of Object.values(NODE_PATCH_FLOORS)) {
+    assert.equal(nodePatchFloorWarning(floor), null, `exactly at floor ${floor} must not warn`);
+  }
+  assert.equal(nodePatchFloorWarning('v20.19.0'), null);
+  assert.equal(nodePatchFloorWarning('v24.0.0'), null, 'unlisted release line must not warn');
+});
+
 function freePort() {
   return new Promise((resolve) => {
     const server = net.createServer();
