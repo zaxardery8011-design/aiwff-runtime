@@ -376,15 +376,20 @@ function taskQueryZeroReason(status, totalTasks) {
 
 function readBody(req) {
   return new Promise((resolve, reject) => {
-    let body = '';
+    // 收 Buffer、結束時一次解 UTF-8：逐片 `body += chunk` 會把跨片段的中文字切成亂碼。
+    // 上限算 bytes（1MB），不是字元數。
+    const chunks = [];
+    let bytes = 0;
     req.on('data', (chunk) => {
-      body += chunk;
-      if (body.length > 1024 * 1024) {
+      bytes += chunk.length;
+      if (bytes > 1024 * 1024) {
         reject(new Error('Request body too large'));
         req.destroy();
+        return;
       }
+      chunks.push(chunk);
     });
-    req.on('end', () => resolve(body));
+    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
     req.on('error', reject);
   });
 }
@@ -4358,6 +4363,7 @@ if (require.main === module) {
 // 測試用曝面：僅在被 require 時提供純函式，不改變 daemon 執行行為。
 module.exports = {
   isAllowedHostHeader,
+  readBody,
   readUtf8WithinLimit,
   readUtf8Tail,
   loadDotEnv,
