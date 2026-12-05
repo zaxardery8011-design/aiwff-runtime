@@ -917,6 +917,22 @@ test('health: failed_backlog counts failed tasks and names the oldest, ok stays 
   }
 });
 
+// --- health 帶 package.json version，讀不到回 null ---
+test('health: reports package.json version, null when unreadable', async () => {
+  const expected = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8')).version;
+  assert.equal(agentModule.readRuntimeVersion(), expected);
+  assert.equal(agentModule.readRuntimeVersion(path.join(__dirname, 'no-such-package.json')), null);
+
+  const runtime = await startDaemon();
+  try {
+    const health = await requestJson(runtime.port, 'GET', '/api/health');
+    assert.equal(health.ok, true);
+    assert.equal(health.version, expected);
+  } finally {
+    await stopDaemon(runtime.daemon);
+  }
+});
+
 // --- (4) 讀取端遇未知 row type 跳筆、不整條凍結 ---
 test('ledger reader: a task row that parses but is not an object does not freeze the whole list', () => {
   fs.mkdirSync(TASKS_DIR, { recursive: true });
