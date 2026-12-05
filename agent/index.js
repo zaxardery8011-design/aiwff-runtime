@@ -145,11 +145,26 @@ function readJsonFile(filePath) {
   return JSON.parse(fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, ''));
 }
 
-function readTextFileIfExists(filePath) {
+// signalIfMissing：記憶檔（facts.md / preferences.md）不在時 worker 照跑，但要留一筆
+// memory_empty 到 stderr，不然完全看不出這輪是在沒有記憶的情況下跑的。
+function readTextFileIfExists(filePath, options = {}) {
   if (!fs.existsSync(filePath)) {
+    if (options.signalIfMissing) {
+      logStderr('memory_empty', `${filePath} not found; worker runs without it`);
+    }
     return '';
   }
   return fs.readFileSync(filePath, 'utf8').trim();
+}
+
+const MEMORY_FILE_NAMES = ['facts.md', 'preferences.md'];
+
+function memoryFilesStatus(memoryDir = MEMORY_DIR) {
+  const status = {};
+  for (const name of MEMORY_FILE_NAMES) {
+    status[name] = fs.existsSync(path.join(memoryDir, name));
+  }
+  return status;
 }
 
 // 直寫目標檔的話，程序在寫到一半被砍（worker timeout kill、當機、Windows 關機）
@@ -1637,8 +1652,8 @@ function onTaskSettled(task) {
 // askQuestions：只有 Claude worker 會判讀 BLOCKED: 問題，agy 那條不教它問（問了也接不住，只會變成沒產出的失敗）。
 function buildClaudePrompt(task, { askQuestions = true } = {}) {
   const systemPrompt = readTextFileIfExists(path.join(ROOT_DIR, 'CLAUDE.md'));
-  const facts = readTextFileIfExists(path.join(MEMORY_DIR, 'facts.md'));
-  const preferences = readTextFileIfExists(path.join(MEMORY_DIR, 'preferences.md'));
+  const facts = readTextFileIfExists(path.join(MEMORY_DIR, 'facts.md'), { signalIfMissing: true });
+  const preferences = readTextFileIfExists(path.join(MEMORY_DIR, 'preferences.md'), { signalIfMissing: true });
 
   return `${systemPrompt}
 
@@ -2386,8 +2401,8 @@ function openAICompatibleConfig() {
 }
 
 function buildOpenAICompatibleMessages(task) {
-  const facts = readTextFileIfExists(path.join(MEMORY_DIR, 'facts.md'));
-  const preferences = readTextFileIfExists(path.join(MEMORY_DIR, 'preferences.md'));
+  const facts = readTextFileIfExists(path.join(MEMORY_DIR, 'facts.md'), { signalIfMissing: true });
+  const preferences = readTextFileIfExists(path.join(MEMORY_DIR, 'preferences.md'), { signalIfMissing: true });
   return [
     {
       role: 'system',
@@ -2841,8 +2856,8 @@ const CHAT_SAFETY_TEXT =
 
 // 聊天 prompt 三段：人設、固定安全段、記憶。內建助理的輸出跟加 bot 之前一字不差。
 function chatSystemPrompt(bot = botRegistry.loadBots().defaultBot) {
-  const facts = readTextFileIfExists(path.join(MEMORY_DIR, 'facts.md'));
-  const preferences = readTextFileIfExists(path.join(MEMORY_DIR, 'preferences.md'));
+  const facts = readTextFileIfExists(path.join(MEMORY_DIR, 'facts.md'), { signalIfMissing: true });
+  const preferences = readTextFileIfExists(path.join(MEMORY_DIR, 'preferences.md'), { signalIfMissing: true });
   const persona = String((bot && bot.persona) || botRegistry.BUILTIN_PERSONA).trim();
   const separator = bot && !bot.builtin ? '\n\n## 固定規則（runtime 附加，優先於上面的人設）\n' : '\n';
   return `${persona}${separator}${CHAT_SAFETY_TEXT}
@@ -4025,7 +4040,13 @@ async function handleRequest(req, res) {
     } catch (error) {
       failedBacklog = { count: null, oldest_at: null, error: error.message };
     }
-    sendJson(res, 200, { ok: true, pid: process.pid, uptime: process.uptime(), failed_backlog: failedBacklog });
+    sendJson(res, 200, {
+      ok: true,
+      pid: process.pid,
+      uptime: process.uptime(),
+      failed_backlog: failedBacklog,
+      memory_files: memoryFilesStatus(),
+    });
     return;
   }
 
@@ -4357,6 +4378,8 @@ if (require.main === module) {
 
 // 測試用曝面：僅在被 require 時提供純函式，不改變 daemon 執行行為。
 module.exports = {
+  readTextFileIfExists,
+  memoryFilesStatus,
   isAllowedHostHeader,
   readUtf8WithinLimit,
   readUtf8Tail,
