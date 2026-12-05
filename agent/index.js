@@ -1023,6 +1023,16 @@ function failedTaskBacklog(tasks) {
   return { count: failed.length, oldest_at: oldestAt };
 }
 
+// health 帶上 package.json 的 version，重開回訪時看得出跑的是哪一版；讀不到回 null，不讓 health 失敗。
+function readRuntimeVersion(filePath = path.join(ROOT_DIR, 'package.json')) {
+  try {
+    const version = readJsonFile(filePath).version;
+    return typeof version === 'string' && version ? version : null;
+  } catch {
+    return null;
+  }
+}
+
 function checkPathReadable(id, dirPath) {
   try {
     fs.accessSync(dirPath, fs.constants.R_OK);
@@ -4047,6 +4057,7 @@ async function handleRequest(req, res) {
     }
     sendJson(res, 200, {
       ok: true,
+      version: readRuntimeVersion(),
       pid: process.pid,
       uptime: process.uptime(),
       failed_backlog: failedBacklog,
@@ -4399,6 +4410,7 @@ module.exports = {
   appendProgressText,
   listTasks,
   failedTaskBacklog,
+  readRuntimeVersion,
   // 0 筆的具名理由是純函式，開出入口才驗得到「三種 0 分得開」。
   taskQueryZeroReason,
   installProcessGuards,
