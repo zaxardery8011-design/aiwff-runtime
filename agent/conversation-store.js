@@ -42,6 +42,16 @@ function generation(id) {
   return generations.get(id) || 0;
 }
 
+// 孤立代理字元（只有高半或低半的 UTF-16 代理）換成 U+FFFD。
+// JSON.stringify 會把它寫成 "\udXXX" 跳脫，Node 自己讀得回來，但嚴格的 JSON／UTF-8 讀取端（Python 嚴格模式、
+// Postgres jsonb、Rust serde 等）會整份拒收；來源常見是 CLI 輸出被切在半個 emoji 上，或下面的 slice 剛好切開一對代理。
+// engines 是 node >=18，String.prototype.toWellFormed 要 20 才有，所以自己寫。
+const LONE_SURROGATE_RE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g;
+
+function toWellFormedText(value) {
+  return typeof value === 'string' ? value.replace(LONE_SURROGATE_RE, '\uFFFD') : value;
+}
+
 // 回傳 true／false；id 不合法會拋（呼叫端要先驗），寫檔失敗只記 stderr 回 false。
 function append(id, { role, text, kind, ts } = {}) {
   const filePath = conversationPath(id);
@@ -49,9 +59,9 @@ function append(id, { role, text, kind, ts } = {}) {
     throw new Error(`invalid conversation role: ${role}`);
   }
   const body = String(text ?? '');
-  const entry = { ts: ts || new Date().toISOString(), role, text: body };
+  const entry = { ts: ts || new Date().toISOString(), role, text: toWellFormedText(body) };
   if (body.length > MAX_LINE_CHARS) {
-    entry.text = body.slice(0, MAX_LINE_CHARS);
+    entry.text = toWellFormedText(body.slice(0, MAX_LINE_CHARS));
     entry.truncated = true;
   }
   if (kind) {
@@ -152,4 +162,5 @@ module.exports = {
   readRecent,
   reset,
   replayLabel,
+  toWellFormedText,
 };
