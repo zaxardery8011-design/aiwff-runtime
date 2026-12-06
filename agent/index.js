@@ -172,8 +172,9 @@ function memoryFilesStatus(memoryDir = MEMORY_DIR) {
 // 改成 同目錄 temp → rename 原子換檔：rename 之前目標檔一直是上一份完整內容。
 // rename 在目標被別的程序開著時（Windows 常見）可能 EPERM/EBUSY，這時退回直寫，
 // 最差也只是回到原本的行為，不會比修之前差。
+// 字串值裡的孤立代理字元先換成 U+FFFD（原因見 conversation-store.toWellFormedText），存檔讀回仍是嚴格合法的 JSON。
 function writeJsonFile(filePath, value) {
-  const text = `${JSON.stringify(value, null, 2)}\n`;
+  const text = `${JSON.stringify(value, (_key, v) => conversationStore.toWellFormedText(v), 2)}\n`;
   const tmpPath = `${filePath}.tmp-${process.pid}`;
   try {
     fs.writeFileSync(tmpPath, text);
