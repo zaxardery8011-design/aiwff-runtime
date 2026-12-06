@@ -172,8 +172,9 @@ function memoryFilesStatus(memoryDir = MEMORY_DIR) {
 // 改成 同目錄 temp → rename 原子換檔：rename 之前目標檔一直是上一份完整內容。
 // rename 在目標被別的程序開著時（Windows 常見）可能 EPERM/EBUSY，這時退回直寫，
 // 最差也只是回到原本的行為，不會比修之前差。
+// 字串值裡的孤立代理字元先換成 U+FFFD（原因見 conversation-store.toWellFormedText），存檔讀回仍是嚴格合法的 JSON。
 function writeJsonFile(filePath, value) {
-  const text = `${JSON.stringify(value, null, 2)}\n`;
+  const text = `${JSON.stringify(value, (_key, v) => conversationStore.toWellFormedText(v), 2)}\n`;
   const tmpPath = `${filePath}.tmp-${process.pid}`;
   try {
     fs.writeFileSync(tmpPath, text);
@@ -391,15 +392,20 @@ function taskQueryZeroReason(status, totalTasks) {
 
 function readBody(req) {
   return new Promise((resolve, reject) => {
-    let body = '';
+    // 收 Buffer、結束時一次解 UTF-8：逐片 `body += chunk` 會把跨片段的中文字切成亂碼。
+    // 上限算 bytes（1MB），不是字元數。
+    const chunks = [];
+    let bytes = 0;
     req.on('data', (chunk) => {
-      body += chunk;
-      if (body.length > 1024 * 1024) {
+      bytes += chunk.length;
+      if (bytes > 1024 * 1024) {
         reject(new Error('Request body too large'));
         req.destroy();
+        return;
       }
+      chunks.push(chunk);
     });
-    req.on('end', () => resolve(body));
+    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
     req.on('error', reject);
   });
 }
@@ -1016,6 +1022,16 @@ function failedTaskBacklog(tasks) {
     }
   }
   return { count: failed.length, oldest_at: oldestAt };
+}
+
+// health 帶上 package.json 的 version，重開回訪時看得出跑的是哪一版；讀不到回 null，不讓 health 失敗。
+function readRuntimeVersion(filePath = path.join(ROOT_DIR, 'package.json')) {
+  try {
+    const version = readJsonFile(filePath).version;
+    return typeof version === 'string' && version ? version : null;
+  } catch {
+    return null;
+  }
 }
 
 function checkPathReadable(id, dirPath) {
@@ -4042,6 +4058,7 @@ async function handleRequest(req, res) {
     }
     sendJson(res, 200, {
       ok: true,
+      version: readRuntimeVersion(),
       pid: process.pid,
       uptime: process.uptime(),
       failed_backlog: failedBacklog,
@@ -4381,6 +4398,7 @@ module.exports = {
   readTextFileIfExists,
   memoryFilesStatus,
   isAllowedHostHeader,
+  readBody,
   readUtf8WithinLimit,
   readUtf8Tail,
   loadDotEnv,
@@ -4393,6 +4411,7 @@ module.exports = {
   appendProgressText,
   listTasks,
   failedTaskBacklog,
+  readRuntimeVersion,
   // 0 筆的具名理由是純函式，開出入口才驗得到「三種 0 分得開」。
   taskQueryZeroReason,
   installProcessGuards,
