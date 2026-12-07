@@ -24,7 +24,7 @@ It runs on your machine for one operator. You send a task. A worker runs it. The
 | A chatbot that only replies once and stops | A local agent loop that can create a task, run Claude CLI, write artifacts, and report completion |
 | An API wrapper around a hosted chat model | A file-backed local runtime using your machine, your files, and your Claude CLI |
 | A fixed workflow builder where every path is drawn in advance | A task queue where Claude can plan and use tools inside the configured boundary |
-| Where task state lives | 任務、進度和結果寫在這個專案資料夾的檔案裡。 |
+| Task state that disappears when the chat window closes | Tasks, progress and results are plain files in this project folder |
 
 The shortest version is:
 
@@ -132,6 +132,8 @@ npm run verify-demo
 ```
 
 Expected ending: `PASS task status is done: <task id>`. That means the daemon, task queue, worker, and artifact write all work on your machine.
+
+`npm run demo` also prints a WebUI login link, but the demo stops its own server when it finishes, so that link will not open afterwards. To look at the WebUI, run `npm start` (same as `npm run web`) and open the new link it prints.
 
 Notes:
 
@@ -444,7 +446,7 @@ These limitations are intentionally not softened.
 
 | Limitation | Meaning |
 |---|---|
-| Claude subscription required for real worker mode | 預設 mock 不需要 API key。要叫 Claude CLI 真的跑，要用你自己的 Claude 帳號。 |
+| Claude subscription required for real worker mode | The default mock mode needs no API key. To make Claude CLI actually run tasks, you need your own Claude account. |
 | Single-user design | One Telegram bot is bound to one admin chat ID; this is not a multi-user helpdesk |
 | No multi-node fleet | This runtime runs on one machine and does not coordinate a fleet |
 | Windows PATH setup | Claude CLI on Windows needs `claude.cmd` available on PATH |
@@ -457,10 +459,8 @@ These limitations are intentionally not softened.
 | Phase | Status | Scope |
 |---|---|---|
 | Phase 1 | Done | Mock-first task lifecycle, local file-bus, WebUI, demo verification |
-| Phase 2 | 這版預設 mock。真 worker 要設 ENABLE_REAL_CLAUDE_WORKER=1，而且這版是 Claude CLI。 | Claude CLI worker, TG Bot polling, `CLAUDE.md` brain configuration, lightweight memory injection |
+| Phase 2 | Current. Mock by default; set `ENABLE_REAL_CLAUDE_WORKER=1` for the real worker (Claude CLI in this build) | Claude CLI worker, TG Bot polling, `CLAUDE.md` brain configuration, lightweight memory injection |
 | Phase 3 | Planned | Memory Layer hardening: better extraction, organization, and long-term context management |
-
-這版預設 mock。真 worker 要設 ENABLE_REAL_CLAUDE_WORKER=1，而且這版是 Claude CLI。
 
 ## Support
 
