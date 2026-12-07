@@ -148,15 +148,7 @@ Prerequisites:
 | Claude CLI | `claude --version` for real worker mode |
 | Telegram Bot Token | Create one with `@BotFather` for Telegram mode |
 
-10-minute setup:
-
-```bash
-git clone https://github.com/zaxardery8011-design/aiwff-runtime
-cd aiwff-runtime
-cp .env.example .env
-```
-
-Edit `.env`:
+Telegram + real Claude CLI. Do the Quick Start block above first, then in the same folder edit `.env`:
 
 ```env
 TG_BOT_TOKEN=<your_bot_token>
@@ -181,13 +173,7 @@ Then verify it:
 4. Wait for the Telegram completion notice.
 5. Inspect the artifact path shown in the task detail panel.
 
-Useful local checks:
-
-```bash
-npm run doctor
-npm run demo
-npm run verify-demo
-```
+To re-check the install later, run the last three lines of the Quick Start block again (`npm run doctor`, `npm run demo`, `npm run verify-demo`).
 
 For a mock-only run without Claude CLI execution, set:
 
@@ -212,12 +198,11 @@ Paste this prompt into a local coding agent when you want a mock-only install an
 步驟：
 1. git clone https://github.com/zaxardery8011-design/aiwff-runtime
 2. cd aiwff-runtime
-3. 檢查 Node.js 與 npm：node --version；npm --version。Node.js 必須 >= 18。
-4. npm install
+3. 檢查 Node.js：node --version。Node.js 必須 >= 18。這個 repo 零外部依賴，不用 npm install。
+4. cp .env.example .env（PowerShell 同一行可直接跑）
 5. npm run doctor
-6. MOCK_WORKER=1 npm run demo
-   - PowerShell 可用：$env:MOCK_WORKER='1'; npm run demo
-7. npm run verify-demo
+6. npm run demo（不用 API key，跑的是 mock）
+7. npm run verify-demo，最後一行應是 PASS task status is done: <task id>
 8. npm run web
 9. 回報：
    - demo task id

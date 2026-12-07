@@ -154,15 +154,7 @@ npm run verify-demo
 | 手機交辦與通知 | 從 Telegram 丟任務、收完成通知 | Telegram bot token、你的 admin chat ID | 沒有 Telegram 仍可用 WebUI；只是不能從手機 bot 收發 |
 | 進階危險模式 | 讓 Claude CLI 跳過逐次核可 | 明確設定 `CLAUDE_BYPASS_APPROVALS=1` | 沒有比較安全；會保留 Claude CLI 的核可流程 |
 
-10 分鐘安裝：
-
-```bash
-git clone https://github.com/zaxardery8011-design/aiwff-runtime
-cd aiwff-runtime
-cp .env.example .env
-```
-
-如果你要接 Telegram，編輯 `.env`：
+接 Telegram／真 Claude worker：先跑完上面「貼上就能裝」那一段，再在同一個資料夾編輯 `.env`：
 
 ```env
 TG_BOT_TOKEN=<your_bot_token>
@@ -187,13 +179,7 @@ npm start
 4. 等 Telegram 或 WebUI 顯示完成。
 5. 在任務詳情裡找到 artifact 路徑。
 
-常用本機檢查：
-
-```bash
-npm run doctor
-npm run demo
-npm run verify-demo
-```
+之後要再檢查安裝，重跑快速開始那段的最後三行（`npm run doctor`、`npm run demo`、`npm run verify-demo`）。
 
 只想跑 mock，不呼叫 Claude CLI：
 
@@ -218,12 +204,11 @@ MOCK_WORKER=1
 步驟：
 1. git clone https://github.com/zaxardery8011-design/aiwff-runtime
 2. cd aiwff-runtime
-3. 檢查 Node.js 與 npm：node --version；npm --version。Node.js 必須 >= 18。
-4. npm install
+3. 檢查 Node.js：node --version。Node.js 必須 >= 18。這個 repo 零外部依賴，不用 npm install。
+4. cp .env.example .env（PowerShell 同一行可直接跑）
 5. npm run doctor
-6. MOCK_WORKER=1 npm run demo
-   - PowerShell 可用：$env:MOCK_WORKER='1'; npm run demo
-7. npm run verify-demo
+6. npm run demo（不用 API key，跑的是 mock）
+7. npm run verify-demo，最後一行應是 PASS task status is done: <task id>
 8. npm run web
 9. 回報：
    - demo task id
