@@ -335,14 +335,15 @@ HUD 的「模式」會變成 `claude（真實 worker）`。真 worker 產出的�
 不管走 A 還是 B，都用同一個方式確認：
 
 1. 在 WebUI 切到「對話 / 新任務」分頁，送一句：`你好，你是誰？`
-2. 等對話分頁出現「狀態：完成」和產出路徑，用檔案總管或編輯器打開那個檔 `data/artifacts/<task_id>.result.md`。WebUI 目前只顯示路徑，不會直接把回答內容秀在畫面上。
+2. 等任務跑完，對話分頁會多一則標著「回答」的訊息，內容就是它的回答。這則要**已登入**才讀得到（用 §2 步驟 8 終端機印的登入連結開 WebUI）；沒登入會顯示「回答讀取失敗」。完整產出也存在 `data/artifacts/<task_id>.result.md`，超過 64KB 時畫面只顯示前段，全文看這個檔。
 3. 判斷：
 
 | 你看到的 | 代表 |
 |---|---|
 | 一段真的在回答你的文字 | ✅ **接上了，這章完成**。之後怎麼給它個性與記憶，見 [usage.md](usage.md) §6 |
-| 產出是 `.result.json`、內容是 `Mock worker completed task: ...` | ❌ 還在 mock：`MOCK_WORKER` 沒清空，或改完 `.env` 沒重開 `npm run web` |
+| 回答只寫 `Mock worker completed task: ...`（產出檔是 `.result.json`） | ❌ 還在 mock：`MOCK_WORKER` 沒清空，或改完 `.env` 沒重開 `npm run web` |
 | 任務變成 `failed` | ❌ 有設定沒接好，看 3.5 |
+| 「回答讀取失敗」 | ❌ 沒登入：用終端機印的 `?token=` 登入連結重開 WebUI 再送一次 |
 
 ### 3.5 接不上時先對這張表
 
