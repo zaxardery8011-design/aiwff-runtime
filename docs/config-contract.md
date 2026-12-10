@@ -59,7 +59,7 @@ Precedence is also unstated in `.env.example`: `:74` skips any key for which `pr
 
 Each of these turns a wrong input into a working default with no output on any stream. Values below are measured, not reasoned.
 
-**1. `envFlag()` accepts exactly two spellings** (`agent/index.js:24-26`): `'1'` and a case-insensitive `'true'`. Everything else is `false`, and because the miss goes through `String(undefined)`, *unset* and *set to a word this function does not know* produce the identical result:
+**1. `envFlag()` accepts exactly two spellings** (`agent/index.js:39-41`): `1` and `true` (any case). Everything else counts as off. Unset counts as off too, so a value it does not know looks the same as no value:
 
 ```
 ENABLE_REAL_CLAUDE_WORKER=yes     -> envFlag: false  -> shouldUseMockWorker(): true
@@ -68,7 +68,20 @@ ENABLE_REAL_CLAUDE_WORKER=1       -> envFlag: true   -> shouldUseMockWorker(): f
 (unset)                           -> envFlag: false
 ```
 
-This is the sharpest cost in the file, readable today: an operator who sets `ENABLE_REAL_CLAUDE_WORKER=yes` gets **mock output that looks like real worker output**, because `shouldUseMockWorker()` (`:899-901`) is `envFlag('MOCK_WORKER') || !envFlag('ENABLE_REAL_CLAUDE_WORKER')` — an unrecognised value falls to the `!false` branch and selects mock. Nothing in the log distinguishes that from a deliberate mock run.
+This is the most costly case in this file:
+
+- You set `ENABLE_REAL_CLAUDE_WORKER=yes`.
+- `yes` is not `1` or `true`, so the flag reads as off.
+- `shouldUseMockWorker()` (`:2206-2208`) is `envFlag('MOCK_WORKER') || !envFlag('ENABLE_REAL_CLAUDE_WORKER')`. Off means the mock worker is used.
+- The mock reply looks like a real reply. The log does not say mock was chosen.
+
+To check which worker your current shell would get, run this in the same shell (bash or PowerShell). It uses the same rule as `shouldUseMockWorker()`:
+
+```
+node -e "const f=n=>process.env[n]==='1'||String(process.env[n]).toLowerCase()==='true'; console.log(f('MOCK_WORKER')||!f('ENABLE_REAL_CLAUDE_WORKER')?'mock worker':'real worker')"
+```
+
+It reads the shell environment only, not `.env`. If you keep the flag in `.env`, look at the value there: it must be exactly `1` or `true`.
 
 **2. `envInt()` cannot distinguish garbage from unset** (`:28-32`). `Number.parseInt` returns `NaN` for both, and both return the fallback:
 
