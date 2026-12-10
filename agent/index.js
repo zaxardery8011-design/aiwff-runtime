@@ -113,6 +113,46 @@ function loadDotEnv(envPath = path.join(ROOT_DIR, '.env')) {
   }
 }
 
+// worker 預設只拿核心環境變數，不整包繼承 process.env（.env 讀進來的 TG_BOT_TOKEN、
+// AIWFF_RUNTIME_TOKEN 等不該讓 worker 裡跑的命令讀到）。
+// AIWFF_WORKER_INHERIT_ENV=all 可整包繼承；AIWFF_WORKER_ENV_PASSTHROUGH=A,B 可另外放行指定鍵。
+const WORKER_ENV_CORE_KEYS = [
+  'PATH', 'PATHEXT', 'SYSTEMROOT', 'WINDIR', 'COMSPEC', 'SYSTEMDRIVE', 'OS',
+  'TEMP', 'TMP', 'TMPDIR',
+  'HOME', 'USERPROFILE', 'HOMEDRIVE', 'HOMEPATH', 'USERNAME', 'USER', 'LOGNAME', 'USERDOMAIN',
+  'APPDATA', 'LOCALAPPDATA', 'PROGRAMDATA', 'PROGRAMFILES', 'PROGRAMFILES(X86)', 'PROGRAMW6432',
+  'COMMONPROGRAMFILES', 'COMMONPROGRAMFILES(X86)',
+  'NUMBER_OF_PROCESSORS', 'PROCESSOR_ARCHITECTURE',
+  'LANG', 'LANGUAGE', 'TERM', 'SHELL', 'TZ',
+  'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY', 'ALL_PROXY',
+  'NODE_EXTRA_CA_CERTS', 'SSL_CERT_FILE', 'SSL_CERT_DIR',
+  'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_CACHE_HOME', 'XDG_RUNTIME_DIR',
+  'CLAUDE_CONFIG_DIR',
+];
+const WORKER_ENV_CORE_PREFIXES = ['LC_', 'ANTHROPIC_', 'CLAUDE_CODE_'];
+
+function buildWorkerEnv(sourceEnv = process.env) {
+  const mode = String(sourceEnv.AIWFF_WORKER_INHERIT_ENV || 'core').trim().toLowerCase();
+  if (mode === 'all') {
+    return { ...sourceEnv };
+  }
+  const allowed = new Set(WORKER_ENV_CORE_KEYS);
+  for (const key of String(sourceEnv.AIWFF_WORKER_ENV_PASSTHROUGH || '').split(',')) {
+    const trimmed = key.trim().toUpperCase();
+    if (trimmed) {
+      allowed.add(trimmed);
+    }
+  }
+  const env = {};
+  for (const [key, value] of Object.entries(sourceEnv)) {
+    const upper = key.toUpperCase();
+    if (allowed.has(upper) || WORKER_ENV_CORE_PREFIXES.some((prefix) => upper.startsWith(prefix))) {
+      env[key] = value;
+    }
+  }
+  return env;
+}
+
 function ensureDirectories() {
   fs.mkdirSync(TASKS_DIR, { recursive: true });
   fs.mkdirSync(ARTIFACTS_DIR, { recursive: true });
@@ -1122,6 +1162,7 @@ function spawnMockWorker(task) {
     cwd: ROOT_DIR,
     detached: true,
     stdio: 'ignore',
+    env: buildWorkerEnv(),
   });
   trackWorker(taskId, child);
   // stdio 是 ignore，沒有輸出可以再細分；只能誠實說「已 detach、之後看不見」。
@@ -2012,6 +2053,7 @@ function spawnClaudeProcess(claudeCmd, args, optionsOverride = {}) {
   const options = {
     cwd: optionsOverride.cwd || ROOT_DIR,
     stdio: ['pipe', 'pipe', 'pipe'],
+    env: buildWorkerEnv(),
   };
   if (process.platform !== 'win32') {
     return spawn(claudeCmd, args, options);
@@ -2303,6 +2345,7 @@ function spawnAgyWorker(task, attempt = 1) {
     cwd: workerCwd,
     stdio: ['ignore', 'pipe', 'pipe'],
     windowsHide: true,
+    env: buildWorkerEnv(),
   });
   trackWorker(task.id, child);
 
@@ -4402,6 +4445,7 @@ module.exports = {
   readUtf8WithinLimit,
   readUtf8Tail,
   loadDotEnv,
+  buildWorkerEnv,
   safeWriteJsonFile,
   // 存檔當下驗 schema 這一包：violation 是純函式（好驗具名 cause），
   // safeWriteTaskFile 是實際的落檔口（好驗「拒絕時目標檔不被動到」）。
