@@ -30,6 +30,9 @@ const FUNCTIONS = [
   'questionTextFor',
   'fillQuestionCards',
   'submitTaskAnswer',
+  'isPlainResumableTask',
+  'resumeButtonHtml',
+  'submitTaskResume',
 ];
 
 function load(progress, extra = {}) {
@@ -42,6 +45,8 @@ function load(progress, extra = {}) {
       answerDrafts: {},
       answerBusy: {},
       answerStatus: {},
+      resumeBusy: {},
+      resumeStatus: {},
     },
     renders: 0,
     rerenderQuestionLists() {
@@ -177,4 +182,56 @@ test('續跑被拒時顯示後端給的原因，草稿保留', async () => {
   await ctx.submitTaskAnswer(QUESTION_TASK.id);
   assert.equal(ctx.state.answerStatus[QUESTION_TASK.id], '送出失敗：answer 最多 2000 字');
   assert.equal(ctx.state.answerDrafts[QUESTION_TASK.id], '很長的回答');
+});
+
+const FAILED_TASK = { id: '22222222-3333-4444-8555-666666666666', status: 'failed', updated_at: '2026-12-11T00:00:00.000Z' };
+
+test('續跑鈕：failed 與非 question 的 blocked 有；等回答、done、running 沒有', () => {
+  const ctx = load({});
+  assert.match(ctx.resumeButtonHtml(FAILED_TASK), /<button[^>]*data-resume-submit="22222222-3333-4444-8555-666666666666"[^>]*>續跑<\/button>/);
+  assert.match(ctx.resumeButtonHtml({ ...FAILED_TASK, status: 'blocked', blocked_reason: 'timeout' }), /data-resume-submit=/);
+  assert.equal(ctx.resumeButtonHtml(QUESTION_TASK), '', '等回答的任務用回答卡續跑，不重複出鈕');
+  assert.equal(ctx.resumeButtonHtml({ ...FAILED_TASK, status: 'done' }), '');
+  assert.equal(ctx.resumeButtonHtml({ ...FAILED_TASK, status: 'running' }), '');
+});
+
+test('按下續跑：POST /api/tasks/:id/resume、不帶 answer；成功後任務換成伺服器回的狀態、鈕消失', async () => {
+  const calls = [];
+  const ctx = load(
+    {},
+    {
+      fetch: async (route, options) => {
+        calls.push({ route, options });
+        return { ok: true, status: 202, json: async () => ({ ok: true, task: { ...FAILED_TASK, status: 'pending' } }) };
+      },
+    },
+  );
+  ctx.state.tasks = [FAILED_TASK];
+  await ctx.submitTaskResume(FAILED_TASK.id);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].route, '/api/tasks/22222222-3333-4444-8555-666666666666/resume');
+  assert.equal(calls[0].options.method, 'POST');
+  assert.equal(calls[0].options.credentials, 'same-origin');
+  assert.deepEqual(JSON.parse(calls[0].options.body), {});
+  assert.equal(ctx.state.tasks[0].status, 'pending');
+  assert.equal(ctx.state.resumeBusy[FAILED_TASK.id], false);
+  const html = ctx.resumeButtonHtml(ctx.state.tasks[0]);
+  assert.doesNotMatch(html, /<button/);
+  assert.match(html, /已送出續跑/);
+});
+
+test('續跑被拒（例如到上限）時把後端原因跳脫後顯示在鈕旁邊，鈕還在', async () => {
+  const ctx = load(
+    {},
+    {
+      fetch: async () => ({ ok: false, status: 409, statusText: 'Conflict', json: async () => ({ ok: false, error: '已續跑 3 次 <到上限>' }) }),
+    },
+  );
+  ctx.state.tasks = [FAILED_TASK];
+  await ctx.submitTaskResume(FAILED_TASK.id);
+  assert.equal(ctx.state.resumeStatus[FAILED_TASK.id], '續跑失敗：已續跑 3 次 <到上限>');
+  const html = ctx.resumeButtonHtml(FAILED_TASK);
+  assert.match(html, /data-resume-submit=/);
+  assert.match(html, /續跑失敗：已續跑 3 次 &lt;到上限&gt;/);
+  assert.ok(!html.includes('<到上限>'));
 });
