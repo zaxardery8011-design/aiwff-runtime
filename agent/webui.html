@@ -353,6 +353,7 @@
       font-style: italic;
       font-size: 12px;
     }
+    .empty-hint { margin-top: 6px; font-style: normal; }
     /* 不靜默截斷：被上限砍掉的資料一定要在畫面上講出被砍幾筆、因為哪個上限。
        未截斷時整列不 render（避免噪音）。 */
     .trunc-row {
@@ -1490,6 +1491,13 @@
       return '<div class="empty">' + escapeHtml(text) + '</div>';
     }
 
+    // 空狀態不只說「沒有」，再給一句下一步和 README 對應段落的連結。
+    function emptyWithDocs(text, hint, anchor) {
+      return '<div class="empty" data-empty-docs="1">' + escapeHtml(text) +
+        '<div class="empty-hint">' + escapeHtml(hint) + ' <a href="https://github.com/zaxardery8011-design/aiwff-runtime#' +
+        escapeHtml(anchor) + '" target="_blank" rel="noopener noreferrer">README</a></div></div>';
+    }
+
     // 截斷明示列：只在真的被砍時 render，未截斷回空字串（不佔版面、不製造噪音）。
     // dropped 是後端的實際計數；拿不到就明講「截斷筆數不可得」，絕不填 0 充數。
     function truncationRow(info) {
@@ -1907,6 +1915,18 @@
       });
       if (state.chatPendingConversation && state.chatPendingConversation === currentConversationId()) {
         box.appendChild(chatMessageNode({ role: 'assistant', text: '…', meta: '等回覆', pending: true }));
+      } else if (state.chatMessages.length <= 1) {
+        // 只有開場白：補一句下一步，送出第一則後就不再出現。
+        var hint = document.createElement('div');
+        hint.className = 'empty';
+        hint.textContent = '還沒有訊息。在下面輸入框打字就能開始；聊天和任務怎麼連動見 ';
+        var link = document.createElement('a');
+        link.href = 'https://github.com/zaxardery8011-design/aiwff-runtime#chat-and-tasks';
+        link.target = '_blank';
+        link.rel = 'noopener noreferrer';
+        link.textContent = 'README';
+        hint.appendChild(link);
+        box.appendChild(hint);
       }
       var newButton = byId('chat-new-button');
       if (newButton) newButton.disabled = state.chatBusy || state.loggedIn === false || !!chatUnavailableReason();
@@ -2302,7 +2322,8 @@
 
     function renderTasks() {
       var tasks = sortedTasks();
-      setTaskListHtml('tasks-list', tasks.length ? tasks.map(taskRow).join('') : empty('目前沒有任務'));
+      setTaskListHtml('tasks-list', tasks.length ? tasks.map(taskRow).join('') :
+        emptyWithDocs('目前沒有任務', '從右邊對話建任務，或呼叫 POST /api/tasks。', 'chat-and-tasks'));
     }
 
     function renderEvents() {
