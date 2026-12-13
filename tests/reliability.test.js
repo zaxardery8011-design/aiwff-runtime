@@ -501,6 +501,37 @@ test('startup sweep: orphan running task from a previous process becomes blocked
   }
 });
 
+test('startup sweep: one task that cannot be marked blocked logs one line and does not stop the others', async () => {
+  resetDataDir();
+  const goodId = '00000000-0000-4000-8000-000000000002';
+  const badId = '00000000-0000-4000-8000-000000000003';
+  fs.mkdirSync(TASKS_DIR, { recursive: true });
+  const now = new Date().toISOString();
+  fs.writeFileSync(
+    path.join(TASKS_DIR, `${goodId}.json`),
+    JSON.stringify({ id: goodId, title: 'orphan ok', instruction: 'x', status: 'running', created_at: now, updated_at: now }),
+  );
+  // 多一個 schema 沒有的欄位：存檔時會被 schema 擋下，模擬單筆改狀態失敗。
+  fs.writeFileSync(
+    path.join(TASKS_DIR, `${badId}.json`),
+    JSON.stringify({ id: badId, title: 'orphan bad', instruction: 'x', status: 'running', created_at: now, updated_at: now, not_in_schema: 1 }),
+  );
+  const runtime = await startDaemon({ MOCK_WORKER: '1' });
+
+  try {
+    const { task } = await requestJson(runtime.port, 'GET', `/api/tasks/${goodId}`);
+    assert.equal(task.status, 'blocked');
+    assert.equal(task.blocked_reason, 'interrupted');
+    const badOnDisk = JSON.parse(fs.readFileSync(path.join(TASKS_DIR, `${badId}.json`), 'utf8'));
+    assert.equal(badOnDisk.status, 'running');
+    assert.match(runtime.logs.stderr, new RegExp(`startup-sweep: failed to mark ${badId} as blocked`));
+    assert.match(runtime.logs.stderr, /startup-sweep: marked 1 interrupted running task/);
+    assert.doesNotMatch(runtime.logs.stderr, new RegExp(`marked .*${badId}`));
+  } finally {
+    await stopDaemon(runtime.daemon);
+  }
+});
+
 test('real worker success without artifact fails clearly', async () => {
   resetDataDir();
   const claudeCmd = writeFakeClaude('no-artifact-claude', NO_ARTIFACT_CLAUDE);

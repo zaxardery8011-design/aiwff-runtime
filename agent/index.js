@@ -4354,17 +4354,34 @@ function createRuntimeServer() {
 
 // 上一個 process 留下的 running 任務已沒有 worker 在跑：啟動時改成 blocked，不自動重跑。
 // 不收的話它會永遠掛在 running，帳上看起來像還有人在做。
+// 單筆改不動（寫檔被拒、丟例外）只記一行，照收其他筆、不讓啟動崩掉；
+// 寫檔被拒時 updateTaskStatus 不丟例外，所以要讀回確認真的變 blocked 才算收到。
 function sweepOrphanRunningTasks() {
   const swept = [];
-  for (const task of listTasks()) {
+  let tasks;
+  try {
+    tasks = listTasks();
+  } catch (error) {
+    logStderr('startup-sweep', `could not list tasks, sweep skipped: ${error.message}`);
+    return swept;
+  }
+  for (const task of tasks) {
     if (task.status !== 'running' || !isSafeTaskId(task.id)) {
       continue;
     }
-    updateTaskStatus(task, 'blocked', {
-      blocked_reason: 'interrupted',
-      last_error: `runtime restarted while task was running; not retried automatically (resume with POST /api/tasks/${task.id}/resume)`,
-    });
-    swept.push(task.id);
+    try {
+      updateTaskStatus(task, 'blocked', {
+        blocked_reason: 'interrupted',
+        last_error: `runtime restarted while task was running; not retried automatically (resume with POST /api/tasks/${task.id}/resume)`,
+      });
+      const after = readTask(task.id);
+      if (!after || after.status !== 'blocked') {
+        throw new Error(`status is still ${after ? after.status : 'missing'} after write`);
+      }
+      swept.push(task.id);
+    } catch (error) {
+      logStderr('startup-sweep', `failed to mark ${task.id} as blocked, left as is: ${error.message}`);
+    }
   }
   if (swept.length) {
     logStderr('startup-sweep', `marked ${swept.length} interrupted running task(s) as blocked: ${swept.join(', ')}`);
