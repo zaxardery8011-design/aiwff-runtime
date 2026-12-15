@@ -29,7 +29,7 @@ function render(progress, progressErrors) {
     fmtAgo: () => '', statusLabel: () => '',
   };
   vm.createContext(context);
-  vm.runInContext(['escapeHtml', 'fmtDate', 'renderEvents'].map(extractFunction).join('\n'), context);
+  vm.runInContext(['escapeHtml', 'uiLocale', 'fmtDate', 'renderEvents'].map(extractFunction).join('\n'), context);
   context.renderEvents();
   return out['progress-list'];
 }

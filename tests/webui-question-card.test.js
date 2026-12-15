@@ -23,6 +23,7 @@ function extractFunction(name) {
 
 const FUNCTIONS = [
   'escapeHtml',
+  'uiLocale',
   'fmtDate',
   'workerQuestion',
   'isAnswerableQuestionTask',
