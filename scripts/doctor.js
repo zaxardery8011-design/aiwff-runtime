@@ -8,7 +8,26 @@ const DATA_DIR = path.join(ROOT_DIR, 'data');
 const TASKS_DIR = path.join(ROOT_DIR, 'data', 'tasks');
 const HEALTH_DIR = path.join(DATA_DIR, 'health');
 const HEALTH_RECORD_PATH = path.join(HEALTH_DIR, 'last-run.json');
-const PORT = Number(process.env.PORT || 3100);
+// PORT 填錯（非數字／帶尾巴／超範圍）時，跟 runtime 採用同一個值，並把變數名與採用值寫進 port 檢查的說明，
+// 不再拿 NaN 去探 port。規則與 agent/index.js 的 envInt 一致。
+function resolvePort(raw, fallback = 3100) {
+  if (raw == null || String(raw).trim() === '') {
+    return { port: fallback, note: '' };
+  }
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isFinite(parsed)) {
+    return { port: fallback, note: `PORT=${JSON.stringify(raw)} is not a number; using ${fallback}` };
+  }
+  const used = Math.min(Math.max(parsed, 0), 65535);
+  if (!/^\s*[+-]?\d+\s*$/.test(raw)) {
+    return { port: used, note: `PORT=${JSON.stringify(raw)} is not a whole number; using ${used}` };
+  }
+  if (used !== parsed) {
+    return { port: used, note: `PORT=${JSON.stringify(raw)} is outside 0-65535; using ${used}` };
+  }
+  return { port: used, note: '' };
+}
+const { port: PORT, note: PORT_NOTE } = resolvePort(process.env.PORT);
 const JSON_MODE = process.argv.includes('--json');
 
 const UNSAFE_FLAGS = new Set(['CLAUDE_BYPASS_APPROVALS']);
@@ -356,7 +375,7 @@ async function runJsonDoctor() {
     makeCheck('node_version', nodeMajor >= 18, `${process.version} ${nodeMajor >= 18 ? '>=' : '<'} 18`),
     makeCheck('npm_available', npm.ok, npm.detail),
     makeCheck('git_available', git.ok, git.detail),
-    makeCheck('port_available', port.ok, port.detail),
+    makeCheck('port_available', port.ok, PORT_NOTE ? `${port.detail} (${PORT_NOTE})` : port.detail),
     checkDataDirWritable(),
     checkEnvValid(parsedEnv),
     makeCheck('claude_cli_optional', true, claude.ok ? claude.detail : `optional CLI not found: ${claude.detail}`),
@@ -392,6 +411,9 @@ async function runJsonDoctor() {
 async function runTextDoctor() {
   const node = checkNodeVersionText();
   const dir = checkTasksDirectoryText();
+  if (PORT_NOTE) {
+    console.log(`WARN ${PORT_NOTE}`);
+  }
   const port = await checkPortAvailableText(PORT);
   // 三種收尾都要帶著分母走：PASS 沒帶分母最危險，但 WARN／FAIL 同樣會被當成「doctor 全跑過」。
   const coverageValue = coverage(TEXT_MODE_CHECK_IDS);

@@ -18,7 +18,7 @@ const INBOX_DIR = path.join(DATA_DIR, 'inbox');
 const LOGS_DIR = path.join(DATA_DIR, 'logs');
 const WORKSPACES_DIR = path.join(DATA_DIR, 'workspaces');
 const MEMORY_DIR = path.join(ROOT_DIR, 'memory');
-const PORT = Number(process.env.PORT || 3100);
+const PORT = envInt('PORT', 3100, { min: 0, max: 65535 });
 const RUNTIME_TOKEN_HEADER = 'x-aiwff-runtime-token';
 // cookie 只綁 host、不分 port：名稱帶 port，同一台機器開多個 runtime 時才不會互相覆蓋。
 function runtimeTokenCookieName(port = PORT) {
@@ -40,12 +40,25 @@ function envFlag(name) {
   return process.env[name] === '1' || String(process.env[name]).toLowerCase() === 'true';
 }
 
+// 數字型環境變數填錯時不能默默換值：讀的人只會看到行為變了，不知道是哪個變數、實際用了多少。
+// 所以非整數、帶尾巴、超出範圍都點名變數與實際採用值（stderr），行為本身維持原樣（退回預設或夾到邊界）。
 function envInt(name, fallback, { min = 0, max = Number.MAX_SAFE_INTEGER } = {}) {
-  const parsed = Number.parseInt(process.env[name], 10);
-  if (!Number.isFinite(parsed)) {
+  const raw = process.env[name];
+  if (raw == null || String(raw).trim() === '') {
     return fallback;
   }
-  return Math.min(Math.max(parsed, min), max);
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isFinite(parsed)) {
+    process.stderr.write(`WARN env ${name}=${JSON.stringify(raw)} is not a number; using ${fallback}\n`);
+    return fallback;
+  }
+  const used = Math.min(Math.max(parsed, min), max);
+  if (!/^\s*[+-]?\d+\s*$/.test(raw)) {
+    process.stderr.write(`WARN env ${name}=${JSON.stringify(raw)} is not a whole number; using ${used}\n`);
+  } else if (used !== parsed) {
+    process.stderr.write(`WARN env ${name}=${JSON.stringify(raw)} is outside ${min}-${max}; using ${used}\n`);
+  }
+  return used;
 }
 
 // 「卡住不恢復」與「只是慢」要分得開：無進展時間超過這個門檻才判 stalled，
