@@ -3214,6 +3214,8 @@
     }
     if (chatInput) {
       chatInput.addEventListener('keydown', function(event) {
+        // IME (e.g. Zhuyin) uses Enter to confirm a candidate; don't send half a sentence.
+        if (event.isComposing || event.keyCode === 229) return;
         if (event.key === 'Enter' && !event.shiftKey) {
           event.preventDefault();
           sendChatTask();
