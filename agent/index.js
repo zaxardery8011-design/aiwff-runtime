@@ -56,6 +56,8 @@ const WORKER_STALL_IDLE_SEC = envInt('WORKER_STALL_IDLE_SEC', 120, { min: 1, max
 // 失敗任務基本 retry：預設重試 2 次（共 3 次嘗試），可用環境變數覆蓋。
 const MAX_TASK_RETRIES = envInt('MAX_TASK_RETRIES', 2, { min: 0, max: 10 });
 const RETRY_BACKOFF_MS = envInt('RETRY_BACKOFF_MS', 500, { min: 0, max: 60000 });
+// 模型端點回 429／503 帶 Retry-After 時照它等；要等的時間超過這個上限就不重試，直接記原因失敗。
+const RETRY_AFTER_MAX_MS = 60000;
 
 // Telegram 斷線重連：poll 迴圈用自排程 + 指數退避，單一請求加逾時避免卡死。
 const TG_API_BASE_URL = process.env.TG_API_BASE_URL || 'https://api.telegram.org';
@@ -2471,6 +2473,25 @@ function buildOpenAICompatibleMessages(task) {
   ];
 }
 
+// Retry-After 兩種寫法都收：秒數（"120"）或 HTTP-date（"Wed, 21 Oct 2026 07:28:00 GMT"）。
+// 回傳要等的毫秒數；沒有或看不懂就回 null（照一般退避）。日期已過算 0。
+function parseRetryAfterMs(value, nowMs = Date.now()) {
+  const text = String(value == null ? '' : value).trim();
+  if (!text) {
+    return null;
+  }
+  if (/^\d+$/.test(text)) {
+    const ms = Number(text) * 1000;
+    return Number.isFinite(ms) ? ms : null;
+  }
+  // HTTP-date 一律以星期名開頭；不先擋的話 Date.parse('-5') 會被當成西元前 5 年。
+  const at = /^[A-Za-z]/.test(text) ? Date.parse(text) : NaN;
+  if (!Number.isFinite(at)) {
+    return null;
+  }
+  return Math.max(0, at - nowMs);
+}
+
 // messages 不給就用任務版；聊天模式傳自己的 messages（同一條無工具、單次 completion 路徑）。
 // options.model 有值時取代 AIWFF_OPENAI_MODEL（聊天用 bot 的 model；任務 worker 不傳）。
 async function requestOpenAICompatibleCompletion(task, timeoutMs, messages = buildOpenAICompatibleMessages(task), options = {}) {
@@ -2494,9 +2515,12 @@ async function requestOpenAICompatibleCompletion(task, timeoutMs, messages = bui
   });
   const raw = await response.text();
   if (!response.ok) {
+    const retryAfterMs =
+      response.status === 429 || response.status === 503 ? parseRetryAfterMs(response.headers.get('retry-after')) : null;
     throw Object.assign(new Error(`HTTP ${response.status}: ${raw.slice(0, 500)}`), {
       status: response.status,
       retryable: !(response.status >= 400 && response.status < 500) || response.status === 408 || response.status === 429,
+      retryAfterMs,
     });
   }
   const content = JSON.parse(raw)?.choices?.[0]?.message?.content;
@@ -2529,16 +2553,22 @@ function runOpenAICompatibleWorker(task, attempt = 1) {
         }
         return;
       }
-      const failureReason = `OpenAI-compatible request failed: ${error && error.message}`;
-      if (error?.retryable !== false && attempt <= MAX_TASK_RETRIES) {
+      let failureReason = `OpenAI-compatible request failed: ${error && error.message}`;
+      const retryAfterMs = error && typeof error.retryAfterMs === 'number' ? error.retryAfterMs : null;
+      const retryAfterTooLong = retryAfterMs !== null && retryAfterMs > RETRY_AFTER_MAX_MS;
+      if (retryAfterTooLong) {
+        failureReason += `; Retry-After ${Math.ceil(retryAfterMs / 1000)}s exceeds RETRY_AFTER_MAX_MS ${RETRY_AFTER_MAX_MS}ms, not retrying`;
+      }
+      if (error?.retryable !== false && !retryAfterTooLong && attempt <= MAX_TASK_RETRIES) {
+        const delayMs = retryAfterMs === null ? RETRY_BACKOFF_MS : Math.max(RETRY_BACKOFF_MS, retryAfterMs);
         appendProgressText(
           task.id,
-          `Worker attempt ${attempt} failed (${failureReason}); retrying (${attempt}/${MAX_TASK_RETRIES}) in ${RETRY_BACKOFF_MS}ms`,
+          `Worker attempt ${attempt} failed (${failureReason}); retrying (${attempt}/${MAX_TASK_RETRIES}) in ${delayMs}ms${retryAfterMs === null ? '' : ' (Retry-After)'}`,
         );
         updateTaskStatus(currentTask, 'running', { retry_count: attempt, last_error: failureReason });
         setTimeout(() => {
           runOpenAICompatibleWorker(readTask(task.id) || currentTask, attempt + 1);
-        }, RETRY_BACKOFF_MS);
+        }, delayMs);
         return;
       }
       const failedTask = updateTaskStatus(currentTask, 'failed', {
@@ -4463,6 +4493,9 @@ module.exports = {
   startTelegramIfConfigured,
   tgRequest,
   envInt,
+  // Retry-After 秒數／HTTP-date 解析是純函式，開出入口才驗得到日期格式與「看不懂回 null」。
+  parseRetryAfterMs,
+  RETRY_AFTER_MAX_MS,
   // 「卡住不恢復 vs 只是慢」這一包：追蹤器負責量 idle，classifyTimeout 是純函式判定。
   // 兩個都開出入口，才驗得到「一路吐字的 worker 不會被判 stalled」。
   createWorkerPhaseTracker,
