@@ -2372,10 +2372,47 @@
       }
     }
 
+    // 分頁標題帶任務狀態：切到別的瀏覽器分頁時，也看得到幾筆在跑、有沒有新的失敗。
+    // 「失敗未讀」只算頁面被切走（document.hidden）期間新出現的 failed；切回來就清掉。
+    var tabTitle = { base: document.title || 'AIWFF Runtime 控制台', seenFailed: null, unreadFailed: {} };
+
+    function tabTitleText(tasks) {
+      var running = 0;
+      var failedNow = {};
+      tasks.forEach(function(task) {
+        if (task.status === 'running') running += 1;
+        if (task.status === 'failed') failedNow[task.id] = true;
+      });
+      if (tabTitle.seenFailed) {
+        Object.keys(failedNow).forEach(function(id) {
+          if (!tabTitle.seenFailed[id] && document.hidden) tabTitle.unreadFailed[id] = true;
+        });
+      }
+      tabTitle.seenFailed = failedNow; // 第一次載入只建基準，舊的失敗不算未讀
+      var unread = Object.keys(tabTitle.unreadFailed).length;
+      var parts = [];
+      if (running) parts.push(running + ' 執行中');
+      if (unread) parts.push(unread + ' 失敗未讀');
+      return (parts.length ? '(' + parts.join('・') + ') ' : '') + tabTitle.base;
+    }
+
+    function updateTabTitle() {
+      document.title = tabTitleText(state.tasks || []);
+    }
+
+    if (document.addEventListener) {
+      document.addEventListener('visibilitychange', function() {
+        if (document.hidden) return;
+        tabTitle.unreadFailed = {};
+        updateTabTitle();
+      });
+    }
+
     function renderTasks() {
       var tasks = sortedTasks();
       setTaskListHtml('tasks-list', tasks.length ? tasks.map(taskRow).join('') :
         emptyWithDocs('目前沒有任務', '從右邊對話建任務，或呼叫 POST /api/tasks。', 'chat-and-tasks'));
+      updateTabTitle();
     }
 
     function renderEvents() {
