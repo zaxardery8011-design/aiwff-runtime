@@ -81,13 +81,14 @@ function clipLine(value, maxChars) {
     .slice(0, maxChars);
 }
 
-// 讀一個 bot 檔：回 { bot, warnings }；bot 為 null 表示略過。
+// 讀一個 bot 檔：回 { bot, warnings, failure }；bot 為 null 表示略過，failure 是略過的原因（不是檔案的項目沒有 failure）。
 function readBotFile(dir, fileName) {
   const id = fileName.slice(0, -3);
   const warnings = [];
   if (!isValidBotId(id)) {
-    warnings.push(`略過 ${fileName.slice(0, 80)}：檔名要符合 ${BOT_ID_RE}`);
-    return { bot: null, warnings };
+    const failure = `檔名要符合 ${BOT_ID_RE}`;
+    warnings.push(`略過 ${fileName.slice(0, 80)}：${failure}`);
+    return { bot: null, warnings, failure };
   }
   const filePath = path.join(dir, fileName);
   let raw;
@@ -97,13 +98,15 @@ function readBotFile(dir, fileName) {
       return { bot: null, warnings };
     }
     if (stat.size > MAX_BOT_FILE_BYTES) {
-      warnings.push(`略過 ${fileName}：超過 64KB（${stat.size} bytes）`);
-      return { bot: null, warnings };
+      const failure = `超過 64KB（${stat.size} bytes）`;
+      warnings.push(`略過 ${fileName}：${failure}`);
+      return { bot: null, warnings, failure };
     }
     raw = fs.readFileSync(filePath, 'utf8');
   } catch (error) {
-    warnings.push(`略過 ${fileName}：讀不到（${error.code || error.message}）`);
-    return { bot: null, warnings };
+    const failure = `讀不到（${error.code || error.message}）`;
+    warnings.push(`略過 ${fileName}：${failure}`);
+    return { bot: null, warnings, failure };
   }
   const { fields, body } = parseFrontmatter(raw);
   // 只認 name、description、model，其他鍵一律忽略，也不放進任何回應或 prompt。
@@ -125,11 +128,13 @@ function readBotFile(dir, fileName) {
   return { bot: { id, name, description, model, persona, builtin: false }, warnings };
 }
 
-// 每次呼叫都重讀目錄：改了 bot 檔不用重開。回 { bots, defaultBot, warnings, dir, source }。
+// 每次呼叫都重讀目錄：改了 bot 檔不用重開。回 { bots, defaultBot, warnings, failed, dir, source }。
+// failed 是被整個略過的檔：[{ file, reason }]，其他 bot 照常載入。
 // 目錄不存在、或沒有任何合法檔時，只有內建的 assistant。預設 bot 是依檔名排序的第一個。
 function loadBots() {
   const dir = botsDir();
   const warnings = [];
+  const failed = [];
   let names = [];
   try {
     names = fs
@@ -145,19 +150,24 @@ function loadBots() {
   const bots = [];
   for (const fileName of names) {
     if (!fileName.endsWith('.md')) {
-      warnings.push(`略過 ${fileName.slice(0, 80)}：副檔名要是小寫 .md`);
+      const reason = '副檔名要是小寫 .md';
+      warnings.push(`略過 ${fileName.slice(0, 80)}：${reason}`);
+      failed.push({ file: fileName.slice(0, 80), reason });
       continue;
     }
     const result = readBotFile(dir, fileName);
     warnings.push(...result.warnings);
+    if (result.failure) {
+      failed.push({ file: fileName.slice(0, 80), reason: result.failure });
+    }
     if (result.bot) {
       bots.push(result.bot);
     }
   }
   if (!bots.length) {
-    return { bots: [BUILTIN_BOT], defaultBot: BUILTIN_BOT, warnings, dir, source: 'builtin' };
+    return { bots: [BUILTIN_BOT], defaultBot: BUILTIN_BOT, warnings, failed, dir, source: 'builtin' };
   }
-  return { bots, defaultBot: bots[0], warnings, dir, source: 'dir' };
+  return { bots, defaultBot: bots[0], warnings, failed, dir, source: 'dir' };
 }
 
 // 找 bot：id 沒給回預設 bot；給了但不存在回 null。

@@ -1096,6 +1096,16 @@ function botsDoctorCheck() {
   return { ok: false, detail: `${summary}；警告：${catalog.warnings.join('；')}`, warnings: catalog.warnings };
 }
 
+// 啟動輸出：有 bot 檔被整個略過時，逐一點名檔名與原因（其他 bot 照常可用）；沒有就回空陣列、啟動輸出不變。
+function startupBotFailureLines(catalog = botRegistry.loadBots()) {
+  const failed = Array.isArray(catalog.failed) ? catalog.failed : [];
+  if (!failed.length) {
+    return [];
+  }
+  const items = failed.map((entry) => `${entry.file}（${entry.reason}）`).join('、');
+  return [`bot 設定載入失敗 ${failed.length} 個：${items}；其他 bot 照常可用，詳見 npm run doctor。`];
+}
+
 function getDoctorReport() {
   const nodeMajor = Number(process.versions.node.split('.')[0]);
   const checks = [
@@ -4457,6 +4467,13 @@ function main() {
     if (generated) {
       console.log('（AIWFF_RUNTIME_TOKEN 未設：token 為本次啟動自動產生、只存在記憶體，重啟後會換新連結。）');
     }
+    try {
+      for (const line of startupBotFailureLines()) {
+        console.log(line);
+      }
+    } catch (err) {
+      logStderr('startup bots', err);
+    }
 
     startTelegramIfConfigured();
   });
@@ -4515,6 +4532,7 @@ module.exports = {
   initRuntimeToken,
   runtimeLoginUrl,
   startupLoginLines,
+  startupBotFailureLines,
   LOGIN_URL_FILE,
   // agy provider：args 組裝與 prompt 落檔都開出入口，才驗得到旗標開關與「長 prompt 不進命令列」。
   shouldUseAgyWorker,
