@@ -1,8 +1,11 @@
 // WebUI 一次性登入連結（Jupyter 模式）測試。
 // 在同一個 process 內起 runtime server（不 spawn daemon），每個測試結束自己 close。
 const assert = require('node:assert/strict');
+const { spawnSync } = require('node:child_process');
+const fs = require('node:fs');
 const http = require('node:http');
 const net = require('node:net');
+const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
 
@@ -239,4 +242,89 @@ test('未設 AIWFF_RUNTIME_TOKEN：自動產生 token，登入連結能用', asy
     const stale = await request(port, 'GET', `/?token=${first}`);
     assert.equal(stale.status, 401);
   });
+});
+
+// 跑啟動流程（main），但不佔 port：把 agent 複製到暫存目錄，preload 換掉 listen，
+// 讓「綁定成功」的 callback 直接執行，再結束 process。data/ 也落在暫存目錄，不碰 repo 的。
+function runStartup(rootDir, { isTTY, token }) {
+  const preload = path.join(rootDir, 'fake-listen.js');
+  fs.writeFileSync(
+    preload,
+    [
+      "const http = require('node:http');",
+      `Object.defineProperty(process.stdout, 'isTTY', { value: ${isTTY} });`,
+      'http.Server.prototype.listen = function (port, host, onListening) {',
+      '  onListening();',
+      '  setImmediate(() => process.exit(0));',
+      '  return this;',
+      '};',
+    ].join('\n'),
+  );
+  const result = spawnSync(process.execPath, ['-r', preload, path.join(rootDir, 'agent', 'index.js')], {
+    cwd: rootDir,
+    encoding: 'utf8',
+    timeout: 15000,
+    env: {
+      ...process.env,
+      PORT: '3199',
+      MOCK_WORKER: '1',
+      TG_BOT_TOKEN: '',
+      ADMIN_TG_CHAT_ID: '',
+      AIWFF_RUNTIME_TOKEN: token,
+    },
+  });
+  assert.equal(result.status, 0, result.stderr);
+  return result;
+}
+
+function withStartupRoot(fn) {
+  const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aiwff-login-file-'));
+  try {
+    fs.cpSync(path.join(ROOT_DIR, 'agent'), path.join(rootDir, 'agent'), { recursive: true });
+    fs.mkdirSync(path.join(rootDir, 'data'));
+    fn(rootDir, path.join(rootDir, 'data', 'webui_login_url.txt'));
+  } finally {
+    fs.rmSync(rootDir, { recursive: true, force: true });
+  }
+}
+
+for (const isTTY of [true, false]) {
+  const where = isTTY ? '終端機' : '輸出被導走';
+
+  test(`啟動（${where}）：登入連結檔寫成當次連結，舊的整個覆蓋`, () => {
+    withStartupRoot((rootDir, loginFile) => {
+      fs.writeFileSync(loginFile, `http://127.0.0.1:65000/?token=${'stale'.repeat(30)}\n`);
+      for (const token of ['first-start-token', 'second-start-token']) {
+        const { stdout } = runStartup(rootDir, { isTTY, token });
+        assert.equal(fs.readFileSync(loginFile, 'utf8'), `http://127.0.0.1:3199/?token=${token}\n`);
+        assert.equal(stdout.includes(token), isTTY, 'only a terminal may show the full token');
+      }
+    });
+  });
+
+  test(`啟動（${where}）：登入連結檔寫不進去時照常啟動，並講下一步`, () => {
+    withStartupRoot((rootDir, loginFile) => {
+      // 同名資料夾擋在那裡：各平台、各權限（含 root）都一定寫檔失敗。
+      fs.mkdirSync(loginFile);
+      const { stdout, stderr } = runStartup(rootDir, { isTTY, token: 'unwritable-token' });
+      assert.match(stdout, /登入連結檔沒寫成功（E[A-Z]+）/);
+      assert.match(stdout, isTTY ? /請直接用上面這條連結登入/ : /下一步：確認這個檔和 data 資料夾可以寫入後重新啟動/);
+      assert.doesNotMatch(stdout, /完整登入連結在：/);
+      assert.match(stderr, /failed to write login url file/);
+      assert.equal(`${stdout}${stderr}`.includes('unwritable-token'), isTTY);
+    });
+  });
+}
+
+test('writeLoginUrlFile：成功回傳 null，失敗回傳錯誤、不丟例外', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aiwff-login-file-'));
+  try {
+    agent.initRuntimeToken();
+    const target = path.join(dir, 'login.txt');
+    assert.equal(agent.writeLoginUrlFile(target), null);
+    assert.equal(fs.readFileSync(target, 'utf8'), `${agent.runtimeLoginUrl()}\n`);
+    assert.equal(agent.writeLoginUrlFile(path.join(dir, 'missing', 'login.txt')).code, 'ENOENT');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

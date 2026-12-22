@@ -531,15 +531,36 @@ function maskedRuntimeLoginUrl() {
   return `http://127.0.0.1:${PORT}/?token=${encodeURIComponent(runtimeToken.slice(0, 4))}…`;
 }
 
+// 每次啟動都把當次的登入連結寫進檔案、蓋掉上一次的：WebUI 未登入的提示不分情況都叫人來這裡找。
+// 寫不進去不擋啟動，回傳錯誤讓啟動訊息講下一步；成功回傳 null。
+function writeLoginUrlFile(filePath = LOGIN_URL_FILE) {
+  try {
+    fs.writeFileSync(filePath, `${runtimeLoginUrl()}\n`, { encoding: 'utf8', mode: 0o600 });
+    return null;
+  } catch (err) {
+    return err;
+  }
+}
+
 // 互動終端機照舊印完整登入連結；stdout 被導到檔案（daemon log）時只印遮罩版，
-// 完整連結改寫進 data/webui_login_url.txt，免得 token 留在 log 裡。
-function startupLoginLines(isTTY) {
+// 完整連結只在 data/webui_login_url.txt，免得 token 留在 log 裡。
+// 連結檔沒寫成功時不再叫人去看那個檔：它不存在，或還是上一次啟動的舊連結。
+function startupLoginLines(isTTY, fileError = null) {
+  const fileWarning = fileError
+    ? `登入連結檔沒寫成功（${fileError.code || fileError.message}）：${LOGIN_URL_FILE}；裡面若有連結，是舊的，不要用。`
+    : '';
   if (isTTY) {
-    return [`登入 WebUI：${runtimeLoginUrl()}`];
+    const lines = [`登入 WebUI：${runtimeLoginUrl()}`];
+    if (fileError) {
+      lines.push(`${fileWarning}請直接用上面這條連結登入。`);
+    }
+    return lines;
   }
   return [
     `登入 WebUI（token 已遮罩）：${maskedRuntimeLoginUrl()}`,
-    `完整登入連結在：${LOGIN_URL_FILE}`,
+    fileError
+      ? `${fileWarning}下一步：確認這個檔和 data 資料夾可以寫入後重新啟動；或直接在終端機跑 npm run web，會印出完整連結。`
+      : `完整登入連結在：${LOGIN_URL_FILE}`,
   ];
 }
 
@@ -4414,14 +4435,11 @@ function main() {
     sweepOrphanRunningTasks();
     console.log(`AIWFF Runtime listening on http://127.0.0.1:${PORT}`);
     const isTTY = Boolean(process.stdout.isTTY);
-    if (!isTTY) {
-      try {
-        fs.writeFileSync(LOGIN_URL_FILE, `${runtimeLoginUrl()}\n`, { encoding: 'utf8', mode: 0o600 });
-      } catch (err) {
-        logStderr('failed to write login url file', err.message);
-      }
+    const loginFileError = writeLoginUrlFile();
+    if (loginFileError) {
+      logStderr('failed to write login url file', loginFileError.message);
     }
-    for (const line of startupLoginLines(isTTY)) {
+    for (const line of startupLoginLines(isTTY, loginFileError)) {
       console.log(line);
     }
     if (generated) {
@@ -4484,6 +4502,7 @@ module.exports = {
   ensureDirectories,
   initRuntimeToken,
   runtimeLoginUrl,
+  writeLoginUrlFile,
   startupLoginLines,
   LOGIN_URL_FILE,
   // agy provider：args 組裝與 prompt 落檔都開出入口，才驗得到旗標開關與「長 prompt 不進命令列」。
