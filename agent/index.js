@@ -1645,6 +1645,15 @@ function telegramChatIdFromConversationId(conversationId, botId) {
   return `${match[1] ? '-' : ''}${match[2]}`;
 }
 
+// 任務收尾（task_settled）的後續步驟被前一道檢查擋掉時，除了 stderr 也在該任務的進度留一行，
+// 寫明哪個事件、哪一步、被哪道檢查略過；只加紀錄，不改判定。任務檔不在就不寫，免得留下孤兒進度檔。
+function noteSettledStepSkipped(task, step, skippedBy) {
+  if (!task || !isSafeTaskId(String(task.id || '')) || !fs.existsSync(taskPath(task.id))) {
+    return;
+  }
+  appendProgressText(task.id, `Skipped on task_settled (${task.status}): ${step}, skipped by ${skippedBy}`);
+}
+
 // 任務結果送回 TG：推回的 chat id 一定要等於 ADMIN_TG_CHAT_ID 才送，不等只寫 stderr。
 function notifyTelegramConversationTask(task) {
   const token = process.env.TG_BOT_TOKEN;
@@ -1652,13 +1661,16 @@ function notifyTelegramConversationTask(task) {
   const chatId = telegramChatIdFromConversationId(task.conversation_id, task.bot_id);
   if (!chatId) {
     logStderr('task-settled telegram', `task ${task.id}: cannot derive a chat id from conversation ${task.conversation_id}, not sent`);
+    noteSettledStepSkipped(task, 'Telegram notice', 'chat id check (no chat id in conversation_id)');
     return;
   }
   if (!adminId || String(chatId) !== String(adminId)) {
     logStderr('task-settled telegram', `task ${task.id}: chat ${chatId} is not ADMIN_TG_CHAT_ID, not sent`);
+    noteSettledStepSkipped(task, 'Telegram notice', 'ADMIN_TG_CHAT_ID check (chat is not the admin chat)');
     return;
   }
   if (!token) {
+    noteSettledStepSkipped(task, 'Telegram notice', 'TG_BOT_TOKEN check (not set)');
     return;
   }
   tgRequest(token, 'sendMessage', { chat_id: chatId, text: telegramTaskSettledText(task) })
@@ -1694,6 +1706,7 @@ function onTaskSettled(task) {
   delete tgPendingNotify[task.id];
   if (!conversationStore.isValidConversationId(task.conversation_id)) {
     logStderr('task-settled', `task ${task.id}: invalid conversation_id, result not recorded`);
+    noteSettledStepSkipped(task, 'conversation record and Telegram notice', 'conversation_id check (invalid id)');
     return;
   }
   try {
