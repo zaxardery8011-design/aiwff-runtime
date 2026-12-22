@@ -1659,7 +1659,7 @@ function freePort() {
 }
 
 // --- (4) OpenAI 相容端點插槽 ---
-function startFakeOpenAI(failureStatus) {
+function startFakeOpenAI(failureStatus, failureHeaders = {}) {
   const requests = [];
   const server = http.createServer((req, res) => {
     let raw = '';
@@ -1668,9 +1668,9 @@ function startFakeOpenAI(failureStatus) {
     });
     req.on('end', () => {
       const body = JSON.parse(raw || '{}');
-      requests.push({ url: req.url, authorization: req.headers.authorization, taskId: req.headers['x-aiwff-task-id'], body });
+      requests.push({ url: req.url, authorization: req.headers.authorization, taskId: req.headers['x-aiwff-task-id'], body, at: Date.now() });
       if (failureStatus && requests.length === 1) {
-        res.writeHead(failureStatus, { 'content-type': 'application/json' });
+        res.writeHead(failureStatus, { 'content-type': 'application/json', ...failureHeaders });
         res.end(JSON.stringify({ error: 'intentional test failure' }));
         return;
       }
@@ -2533,3 +2533,56 @@ for (const status of [400, 401, 404, 408, 429, 503]) {
     }
   });
 }
+
+test('parseRetryAfterMs: seconds and HTTP-date both parse, garbage returns null', () => {
+  const now = Date.parse('2026-12-21T06:00:00.000Z');
+  assert.equal(agentModule.parseRetryAfterMs('3', now), 3000);
+  assert.equal(agentModule.parseRetryAfterMs(' 0 ', now), 0);
+  assert.equal(agentModule.parseRetryAfterMs('Mon, 21 Dec 2026 06:00:05 GMT', now), 5000);
+  assert.equal(agentModule.parseRetryAfterMs('Mon, 21 Dec 2026 05:59:00 GMT', now), 0);
+  for (const bad of [undefined, null, '', 'soon', '-5', '1.5']) {
+    assert.equal(agentModule.parseRetryAfterMs(bad, now), null, `expected null for ${JSON.stringify(bad)}`);
+  }
+});
+
+async function runRetryAfterTask(status, retryAfter) {
+  resetDataDir();
+  const fake = await startFakeOpenAI(status, { 'retry-after': retryAfter });
+  const runtime = await startDaemon({
+    MOCK_WORKER: '',
+    AIWFF_WORKER_PROVIDER: 'openai_compatible',
+    AIWFF_OPENAI_BASE_URL: `http://127.0.0.1:${fake.port}/v1`,
+    AIWFF_OPENAI_MODEL: 'test-model',
+    MAX_TASK_RETRIES: '2',
+    RETRY_BACKOFF_MS: '10',
+  });
+  try {
+    const created = await requestJson(runtime.port, 'POST', '/api/tasks', {
+      title: 'retry-after', instruction: 'respond',
+    }, AUTH_HEADERS);
+    const task = await waitForTaskStatus(runtime.port, created.id, ['done', 'failed'], 10000);
+    return { task, requests: fake.requests.slice() };
+  } finally {
+    await stopDaemon(runtime.daemon);
+    fake.server.close();
+  }
+}
+
+for (const status of [429, 503]) {
+  test(`openai_compatible provider: HTTP ${status} with Retry-After waits that long before retrying`, async () => {
+    const { task, requests } = await runRetryAfterTask(status, '1');
+    assert.equal(task.status, 'done');
+    assert.equal(requests.length, 2);
+    const gapMs = requests[1].at - requests[0].at;
+    assert.ok(gapMs >= 900, `retried after ${gapMs}ms, expected to honor Retry-After 1s`);
+  });
+}
+
+test('openai_compatible provider: Retry-After above RETRY_AFTER_MAX_MS gives up with a named reason', async () => {
+  const tooLongSec = String(Math.ceil(agentModule.RETRY_AFTER_MAX_MS / 1000) + 1);
+  const { task, requests } = await runRetryAfterTask(429, tooLongSec);
+  assert.equal(task.status, 'failed');
+  assert.equal(requests.length, 1);
+  assert.match(task.error, /HTTP 429:/);
+  assert.match(task.error, new RegExp(`Retry-After ${tooLongSec}s exceeds RETRY_AFTER_MAX_MS`));
+});
