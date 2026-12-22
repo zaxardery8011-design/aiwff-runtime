@@ -66,6 +66,41 @@ test('runtime exits 1 and reports EADDRINUSE when its port is occupied', async (
   }
 });
 
+test('a malformed PORT is named with the value actually used, not turned into NaN', async () => {
+  const holder = net.createServer();
+  await listen(holder);
+  const { port } = holder.address();
+
+  try {
+    // 「<port>abc」：parseInt 拿得到數字但帶尾巴，runtime 要點名 PORT 並說出採用值，
+    // 再拿那個值去綁（被占，所以會撞 EADDRINUSE——證明真的用了它，不是 NaN）。
+    const result = await startRuntime(`${port}abc`);
+    assert.equal(result.code, 1);
+    assert.match(result.stderr, new RegExp(`WARN env PORT="${port}abc" is not a whole number; using ${port}`));
+    assert.match(result.stderr, new RegExp(`127\\.0\\.0\\.1:${port}`));
+    assert.doesNotMatch(result.stderr, /NaN/);
+  } finally {
+    await close(holder);
+  }
+});
+
+test('doctor names a non-numeric PORT and the fallback it probed', () => {
+  const { spawnSync } = require('node:child_process');
+  const run = (args) =>
+    spawnSync(process.execPath, [path.join('scripts', 'doctor.js'), ...args], {
+      cwd: ROOT_DIR,
+      env: { ...process.env, PORT: 'abc' },
+      encoding: 'utf8',
+    });
+  const json = JSON.parse(run(['--json']).stdout);
+  const portCheck = json.checks.find((check) => check.id === 'port_available');
+  assert.match(portCheck.detail, /port 3100 /);
+  assert.match(portCheck.detail, /PORT="abc" is not a number; using 3100/);
+  const text = run([]).stdout;
+  assert.match(text, /WARN PORT="abc" is not a number; using 3100/);
+  assert.doesNotMatch(text, /NaN/);
+});
+
 test('second runtime that fails to bind does not sweep the first instance\'s running tasks', async () => {
   const fs = require('node:fs');
   const os = require('node:os');
