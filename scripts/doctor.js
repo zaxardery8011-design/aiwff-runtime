@@ -27,7 +27,6 @@ function resolvePort(raw, fallback = 3100) {
   }
   return { port: used, note: '' };
 }
-const { port: PORT, note: PORT_NOTE } = resolvePort(process.env.PORT);
 const JSON_MODE = process.argv.includes('--json');
 
 const UNSAFE_FLAGS = new Set(['CLAUDE_BYPASS_APPROVALS']);
@@ -183,9 +182,11 @@ function commandVersion(command) {
 function parseDotEnv() {
   const envPath = path.join(ROOT_DIR, '.env');
   const values = {};
+  // runtimeValues：runtime 實際會讀到的值（見 runtimeEnvValue）；values 是格式檢查用的。
+  const runtimeValues = {};
   const errors = [];
   if (!fs.existsSync(envPath)) {
-    return { exists: false, values, errors };
+    return { exists: false, values, runtimeValues, errors };
   }
 
   let raw;
@@ -195,7 +196,7 @@ function parseDotEnv() {
     // The file is there but unreadable: say why it did not load instead of
     // crashing into the generic runtime error.
     errors.push(makeReason(RULE.ENV_LOAD_FAILED, `.env exists but could not be read: ${error.message}`));
-    return { exists: true, values, errors };
+    return { exists: true, values, runtimeValues, errors };
   }
 
   const lines = raw.split(/\r?\n/);
@@ -209,6 +210,10 @@ function parseDotEnv() {
       errors.push(makeReason(RULE.ENV_INVALID_ASSIGNMENT, `line ${index + 1}: invalid assignment`));
       return;
     }
+    // 與 agent/index.js 的 loadDotEnv 同規則：同一個鍵寫兩次時，先寫的非空值優先。
+    if (String(runtimeValues[match[1]] ?? '').trim() === '') {
+      runtimeValues[match[1]] = match[2].replace(/^['"]|['"]$/g, '');
+    }
     let value = match[2].trim();
     const quote = value[0];
     if ((quote === '"' || quote === "'") && value[value.length - 1] !== quote) {
@@ -221,7 +226,7 @@ function parseDotEnv() {
     values[match[1]] = value;
   });
 
-  return { exists: true, values, errors };
+  return { exists: true, values, runtimeValues, errors };
 }
 
 function envValue(parsedEnv, name) {
@@ -230,6 +235,38 @@ function envValue(parsedEnv, name) {
   }
   return parsedEnv.values[name] || '';
 }
+
+// PORT 與 worker 模式要報「runtime 會用的值」，所以取值規則跟 loadDotEnv 一致：
+// shell 裡的非空白值優先，否則用 .env。
+function runtimeEnvValue(parsedEnv, name) {
+  const fromShell = process.env[name];
+  if (String(fromShell ?? '').trim() !== '') {
+    return fromShell;
+  }
+  return parsedEnv.runtimeValues[name] ?? '';
+}
+
+// 判斷順序跟 agent/index.js 的 startTaskWorker 一致；mock 時要說出是哪個開關造成的。
+function describeWorkerMode(parsedEnv) {
+  const flag = (name) => envFlagValue(runtimeEnvValue(parsedEnv, name));
+  if (flag('MOCK_WORKER')) {
+    return 'mock (no real AI is called: MOCK_WORKER is on)';
+  }
+  const provider = runtimeEnvValue(parsedEnv, 'AIWFF_WORKER_PROVIDER').trim().toLowerCase();
+  if (provider === 'openai_compatible') {
+    return 'openai_compatible (real engine)';
+  }
+  if (provider === 'agy' || flag('ENABLE_AGY_WORKER')) {
+    return 'agy (real engine)';
+  }
+  if (!flag('ENABLE_REAL_CLAUDE_WORKER')) {
+    return 'mock (no real AI is called: ENABLE_REAL_CLAUDE_WORKER is not on)';
+  }
+  return 'claude (real engine)';
+}
+
+const DOT_ENV = parseDotEnv();
+const { port: PORT, note: PORT_NOTE } = resolvePort(runtimeEnvValue(DOT_ENV, 'PORT'));
 
 async function probePort(port) {
   return new Promise((resolve) => {
@@ -363,7 +400,7 @@ function recordHealthRun({ mode, ok, coverage: coverageValue, failures }) {
 }
 
 async function runJsonDoctor() {
-  const parsedEnv = parseDotEnv();
+  const parsedEnv = DOT_ENV;
   const npm = commandVersion('npm');
   const git = commandVersion('git');
   const claudeCmd = envValue(parsedEnv, 'CLAUDE_CMD') || 'claude';
@@ -415,6 +452,8 @@ async function runTextDoctor() {
     console.log(`WARN ${PORT_NOTE}`);
   }
   const port = await checkPortAvailableText(PORT);
+  // 只是說明，不是檢查項：不進 coverage 分母，也不影響判決。
+  console.log(`INFO worker mode: ${describeWorkerMode(DOT_ENV)}`);
   // 三種收尾都要帶著分母走：PASS 沒帶分母最危險，但 WARN／FAIL 同樣會被當成「doctor 全跑過」。
   const coverageValue = coverage(TEXT_MODE_CHECK_IDS);
   const covered = formatCoverage(coverageValue);

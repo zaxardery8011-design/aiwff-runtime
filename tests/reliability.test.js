@@ -1721,6 +1721,78 @@ test('doctor coverage: the pass line names how many checks actually ran, not the
   assert.doesNotMatch(warnOut.out, /✓ Doctor passed/);
 });
 
+// doctor 以 scripts/ 的上一層當根目錄：複製到暫存資料夾再跑，.env 與 data/ 都落在那裡，
+// 不碰使用者自己的 .env。shell 裡同名的變數先拿掉，才驗得到 .env 的值。
+function withDoctorSandbox(run) {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'aiwff-doctor-env-'));
+  fs.mkdirSync(path.join(tmpRoot, 'scripts'));
+  fs.copyFileSync(DOCTOR_SCRIPT, path.join(tmpRoot, 'scripts', 'doctor.js'));
+  fs.cpSync(path.join(ROOT_DIR, 'agent'), path.join(tmpRoot, 'agent'), { recursive: true });
+  const names = ['PORT', 'MOCK_WORKER', 'ENABLE_REAL_CLAUDE_WORKER', 'AIWFF_WORKER_PROVIDER', 'ENABLE_AGY_WORKER'];
+  const node = (args, shellEnv) => {
+    const env = { ...process.env };
+    for (const name of names) {
+      delete env[name];
+    }
+    const result = spawnSync(process.execPath, args, { cwd: tmpRoot, env: { ...env, ...shellEnv }, encoding: 'utf8' });
+    assert.equal(result.status, 0, `${result.stdout}${result.stderr}`);
+    return result.stdout;
+  };
+  const writeEnv = (lines) => fs.writeFileSync(path.join(tmpRoot, '.env'), `${lines.join('\n')}\n`);
+  try {
+    return run({
+      writeEnv,
+      doctor: (args = [], shellEnv = {}) => node([path.join('scripts', 'doctor.js'), ...args], shellEnv),
+      runtimePort: (shellEnv = {}) =>
+        node(['-e', "console.log(require('./agent/index.js').envInt('PORT', 3100, { min: 0, max: 65535 }))"], shellEnv).trim(),
+    });
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+}
+
+test('doctor PORT: probes the port from .env, the same one the runtime would use', async () => {
+  const port = await freePort();
+  const other = await freePort();
+  withDoctorSandbox(({ writeEnv, doctor, runtimePort }) => {
+    const cases = [
+      { name: '.env', lines: [`PORT=${port}`], shell: {}, expected: port },
+      { name: 'quoted', lines: [`PORT="${port}"`], shell: {}, expected: port },
+      { name: 'shell wins', lines: [`PORT=${port}`], shell: { PORT: String(other) }, expected: other },
+      { name: 'blank shell value', lines: [`PORT=${port}`], shell: { PORT: ' ' }, expected: port },
+      { name: 'duplicate key', lines: [`PORT=${port}`, `PORT=${other}`], shell: {}, expected: port },
+    ];
+    for (const item of cases) {
+      writeEnv(item.lines);
+      assert.equal(runtimePort(item.shell), String(item.expected), `runtime: ${item.name}`);
+      assert.match(doctor([], item.shell), new RegExp(`port ${item.expected} is available`), item.name);
+    }
+    writeEnv([`PORT=${port}`]);
+    const check = JSON.parse(doctor(['--json'])).checks.find((entry) => entry.id === 'port_available');
+    assert.equal(check.detail, `port ${port} is available`);
+  });
+});
+
+test('doctor worker mode: says mock (and which switch causes it) or names the real engine', async () => {
+  const port = await freePort();
+  withDoctorSandbox(({ writeEnv, doctor }) => {
+    const cases = [
+      [['MOCK_WORKER=1', 'ENABLE_REAL_CLAUDE_WORKER=1'], 'mock (no real AI is called: MOCK_WORKER is on)'],
+      [['MOCK_WORKER=1', 'AIWFF_WORKER_PROVIDER=openai_compatible'], 'mock (no real AI is called: MOCK_WORKER is on)'],
+      [['MOCK_WORKER='], 'mock (no real AI is called: ENABLE_REAL_CLAUDE_WORKER is not on)'],
+      [['MOCK_WORKER=', 'ENABLE_REAL_CLAUDE_WORKER=1'], 'claude (real engine)'],
+      [['AIWFF_WORKER_PROVIDER=openai_compatible', 'ENABLE_AGY_WORKER=1'], 'openai_compatible (real engine)'],
+      [['AIWFF_WORKER_PROVIDER=agy'], 'agy (real engine)'],
+      [['ENABLE_AGY_WORKER=1'], 'agy (real engine)'],
+    ];
+    for (const [lines, expected] of cases) {
+      writeEnv([`PORT=${port}`, ...lines]);
+      const lineOut = doctor().split(/\r?\n/).filter((line) => line.startsWith('INFO worker mode: '));
+      assert.deepEqual(lineOut, [`INFO worker mode: ${expected}`], lines.join(' '));
+    }
+  });
+});
+
 // --- (9) 狀態有歧義時不寫權威標記：磁碟上已有別人的終局判決就拒寫並具名診斷 ---
 const MOCK_WORKER_SCRIPT = path.join(ROOT_DIR, 'examples', 'mock-worker', 'worker.js');
 const ARTIFACTS_DIR = path.join(DATA_DIR, 'artifacts');
