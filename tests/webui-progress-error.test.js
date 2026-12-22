@@ -48,14 +48,17 @@ test('讀取失敗但有上次內容：錯誤行和舊內容都在', () => {
 
 function renderTaskList(tasks) {
   let out = null;
+  let titleUpdates = 0;
   const context = {
     sortedTasks: () => tasks,
     taskRow: (task) => '<row>' + task.id + '</row>',
     setTaskListHtml: (id, html) => { out = html; },
+    updateTabTitle: () => { titleUpdates += 1; },
   };
   vm.createContext(context);
   vm.runInContext(['escapeHtml', 'emptyWithDocs', 'renderTasks'].map(extractFunction).join('\n'), context);
   context.renderTasks();
+  assert.equal(titleUpdates, 1, 'renderTasks 每次重畫都要更新分頁標題');
   return out;
 }
 
