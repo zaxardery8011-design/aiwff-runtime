@@ -1339,6 +1339,9 @@
       answerDrafts: {},
       answerBusy: {},
       answerStatus: {},
+      // 續跑鈕（中斷／失敗任務）：續跑中、續跑結果（taskId → 值）。
+      resumeBusy: {},
+      resumeStatus: {},
       chatMessages: [
         {
           role: 'assistant',
@@ -2249,6 +2252,53 @@
       }
     }
 
+    // 中斷或失敗的任務（failed，或 blocked 但不是在等回答）給一顆「續跑」鈕，
+    // 打既有的 POST /api/tasks/:id/resume、不帶 body；伺服器拒絕時把它的原因顯示在鈕旁邊。
+    function isPlainResumableTask(task) {
+      if (!task || !task.id) return false;
+      if (task.status === 'failed') return true;
+      return task.status === 'blocked' && !isAnswerableQuestionTask(task);
+    }
+
+    function resumeButtonHtml(task) {
+      var busy = !!state.resumeBusy[task.id];
+      var status = busy ? '續跑中…' : (state.resumeStatus[task.id] || '');
+      if (!isPlainResumableTask(task) && !status) return '';
+      var id = escapeHtml(task.id || '');
+      var button = isPlainResumableTask(task)
+        ? '<button type="button" data-resume-submit="' + id + '"' + (busy ? ' disabled' : '') + '>續跑</button>'
+        : '';
+      return '<div class="q-actions task-resume">' + button +
+        '<span class="q-status" data-resume-status="' + id + '">' + escapeHtml(status) + '</span></div>';
+    }
+
+    async function submitTaskResume(taskId) {
+      if (!taskId || state.resumeBusy[taskId]) return;
+      state.resumeBusy[taskId] = true;
+      state.resumeStatus[taskId] = '';
+      rerenderQuestionLists();
+      try {
+        var response = await fetch('/api/tasks/' + encodeURIComponent(taskId) + '/resume', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'content-type': 'application/json' },
+          body: '{}'
+        });
+        var data = {};
+        try { data = await response.json(); } catch (_) { data = {}; }
+        if (!response.ok || data.ok === false) throw new Error(data.error || response.statusText);
+        state.resumeStatus[taskId] = '已送出續跑';
+        if (data.task) {
+          state.tasks = (state.tasks || []).map(function(item) { return item.id === taskId ? data.task : item; });
+        }
+      } catch (error) {
+        state.resumeStatus[taskId] = '續跑失敗：' + error.message;
+      } finally {
+        state.resumeBusy[taskId] = false;
+        rerenderQuestionLists();
+      }
+    }
+
     // 回答卡在清單裡，清單每 5 秒重畫一次：正在打字時先不重畫那一塊，免得草稿和游標被洗掉。
     function setTaskListHtml(id, html) {
       var el = byId(id);
@@ -2269,13 +2319,15 @@
       el.addEventListener('click', function(event) {
         var button = event.target && event.target.closest ? event.target.closest('[data-answer-submit]') : null;
         if (button) submitTaskAnswer(button.getAttribute('data-answer-submit'));
+        var resumeButton = event.target && event.target.closest ? event.target.closest('[data-resume-submit]') : null;
+        if (resumeButton) submitTaskResume(resumeButton.getAttribute('data-resume-submit'));
       });
     }
 
     function taskRow(task) {
       return '<div class="task-row">' +
         '<div>' + statusLabel(task.status) + '</div>' +
-        '<div><div class="task-title">' + escapeHtml(task.title || task.id) + '</div><div class="muted mono">' + escapeHtml(task.id || '') + '</div><div class="soft">' + escapeHtml(taskSummary(task)) + '</div>' + questionCardHtml(task) + '</div>' +
+        '<div><div class="task-title">' + escapeHtml(task.title || task.id) + '</div><div class="muted mono">' + escapeHtml(task.id || '') + '</div><div class="soft">' + escapeHtml(taskSummary(task)) + '</div>' + questionCardHtml(task) + resumeButtonHtml(task) + '</div>' +
         '<div class="muted">' + escapeHtml(fmtDate(task.updated_at || task.created_at)) + '<div>' + taskElapsedHtml(task) + '</div></div>' +
       '</div>';
     }
