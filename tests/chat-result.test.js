@@ -147,6 +147,11 @@ test('未帶 token → 401', async () => {
     assert.equal(response.status, 401);
     assert.equal(response.json.ok, false);
     assert.doesNotMatch(response.raw, /secret answer/);
+    // 401 要講下一步：WebUI 去終端機點最新登入連結，腳本帶哪個 header。
+    assert.match(response.json.error, /^Missing or invalid runtime token\. /);
+    assert.match(response.json.error, /newest login link printed in the terminal running `npm run web`/);
+    assert.match(response.json.error, /x-aiwff-runtime-token: <token> or Authorization: Bearer <token>/);
+    assert.doesNotMatch(response.json.error, new RegExp(FIXED_TOKEN));
   });
 });
 

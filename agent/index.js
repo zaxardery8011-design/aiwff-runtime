@@ -606,13 +606,19 @@ function sameOriginWriteRequest(req) {
   return true;
 }
 
+// 401 的字串要講下一步：WebUI 使用者多半是 runtime 重啟後還拿著舊分頁，腳本使用者多半是 header 名打錯。
+const INVALID_TOKEN_ERROR =
+  'Missing or invalid runtime token. WebUI: open the newest login link printed in the terminal running ' +
+  '`npm run web` (the token changes on every restart unless AIWFF_RUNTIME_TOKEN is set). ' +
+  'Scripts/curl: send it as header x-aiwff-runtime-token: <token> or Authorization: Bearer <token>.';
+
 function verifyWriteAccess(req) {
   const configuredToken = runtimeToken;
   if (!configuredToken) {
     return { ok: false, status: 401, error: 'AIWFF_RUNTIME_TOKEN is required for write requests' };
   }
   if (!timingSafeStringEqual(getRequestToken(req), configuredToken)) {
-    return { ok: false, status: 401, error: 'Missing or invalid runtime token' };
+    return { ok: false, status: 401, error: INVALID_TOKEN_ERROR };
   }
   if (!sameOriginWriteRequest(req)) {
     return { ok: false, status: 403, error: 'Cross-origin write request rejected' };
@@ -623,7 +629,7 @@ function verifyWriteAccess(req) {
 // 需要 token 的讀取（目前只有任務產出內容）：同 getRequestToken 三種來源；GET 不做 Origin 檢查。
 function verifyReadAccess(req) {
   if (!hasValidRuntimeToken(getRequestToken(req))) {
-    return { ok: false, status: 401, error: 'Missing or invalid runtime token' };
+    return { ok: false, status: 401, error: INVALID_TOKEN_ERROR };
   }
   return { ok: true };
 }
