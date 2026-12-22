@@ -46,6 +46,30 @@ test('讀取失敗但有上次內容：錯誤行和舊內容都在', () => {
   assert.match(html, /<pre>step 1 ok<\/pre>/);
 });
 
+function renderTaskList(tasks) {
+  let out = null;
+  const context = {
+    sortedTasks: () => tasks,
+    taskRow: (task) => '<row>' + task.id + '</row>',
+    setTaskListHtml: (id, html) => { out = html; },
+  };
+  vm.createContext(context);
+  vm.runInContext(['escapeHtml', 'emptyWithDocs', 'renderTasks'].map(extractFunction).join('\n'), context);
+  context.renderTasks();
+  return out;
+}
+
+test('任務列表空狀態：講下一步並附 README 連結；有任務後提示消失', () => {
+  const emptyHtml = renderTaskList([]);
+  assert.match(emptyHtml, /目前沒有任務/);
+  assert.match(emptyHtml, /POST \/api\/tasks/);
+  assert.match(emptyHtml, /href="https:\/\/github\.com\/zaxardery8011-design\/aiwff-runtime#chat-and-tasks"/);
+  assert.match(emptyHtml, /rel="noopener noreferrer"/);
+  const listHtml = renderTaskList([{ id: 't1' }]);
+  assert.equal(listHtml, '<row>t1</row>');
+  assert.doesNotMatch(listHtml, /README/);
+});
+
 test('讀取成功：照常顯示內容、沒有錯誤行', () => {
   const html = render({ t1: ['line a'] }, {});
   assert.doesNotMatch(html, /進度讀取失敗/);
