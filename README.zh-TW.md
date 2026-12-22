@@ -143,7 +143,7 @@ npm run verify-demo
 - 前置條件只有 Node.js >= 18 與 `git`。沒有 `npm install` 這一步——這個 repo 零外部依賴。
 - Windows PowerShell 可以原封不動貼同一段（`cp` 是 `Copy-Item` 的別名，已在 PowerShell 5.1 與 7 驗過）。
 - `npm run doctor` 可能警告 port `3100` 被佔用；`npm run demo` 會自己挑一個空 port，所以整段仍會跑完。
-- 想跑 mock 以外的模式（Telegram、真 Claude CLI worker），照 [`.env.example`](.env.example) 的欄位與下方「設定檔」表編輯 `.env`，再跑 `npm start` 並開 `http://127.0.0.1:3100`。真憑證不要 commit。
+- 想跑 mock 以外的模式，照下方[接真 Claude](#接真-claude)和[接 Telegram](#接-telegram)做。全部欄位見 [`.env.example`](.env.example) 與下方「設定檔」表。改完 `.env` 跑 `npm start`，打開它印出的登入連結。真憑證不要 commit。
 
 ### 先看你要跑到哪一層
 
@@ -154,14 +154,16 @@ npm run verify-demo
 | 手機交辦與通知 | 從 Telegram 丟任務、收完成通知 | Telegram bot token、你的 admin chat ID | 沒有 Telegram 仍可用 WebUI；只是不能從手機 bot 收發 |
 | 進階危險模式 | 讓 Claude CLI 跳過逐次核可 | 明確設定 `CLAUDE_BYPASS_APPROVALS=1` | 沒有比較安全；會保留 Claude CLI 的核可流程 |
 
-接 Telegram／真 Claude worker：先跑完上面「貼上就能裝」那一段，再在同一個資料夾編輯 `.env`：
+### 接真 Claude
+
+先跑完上面「貼上就能裝」那一段，並確認同一個終端機裡 `claude --version` 能跑。接著改 `.env` 這兩行。兩行都要改，只改一行還是 mock。
 
 ```env
-TG_BOT_TOKEN=<your_bot_token>
-ADMIN_TG_CHAT_ID=<your_chat_id>
+MOCK_WORKER=
+ENABLE_REAL_CLAUDE_WORKER=1
 ```
 
-啟動：
+`AIWFF_WORKER_PROVIDER` 留空。`.env` 只在啟動時讀一次，runtime 還在跑的話先停掉，再啟動：
 
 ```bash
 npm start
@@ -169,19 +171,47 @@ npm start
 
 > **自訂 port / Windows 提醒：**預設 port 是 `3100`。bash、macOS、Linux 可用 `PORT=3200 npm start`；Windows PowerShell 要寫成 `$env:PORT=3200; npm start`。
 
-接著檢查：
+打開 WebUI：
 
-1. 用瀏覽器打開終端機印出的登入連結（`登入 WebUI：http://127.0.0.1:3100/?token=...`）。沒用登入連結也看得到畫面，但對話分頁不能建立任務。
-   - 之後再回來：沒設 `AIWFF_RUNTIME_TOKEN` 時，每次重啟都會換新 token，舊連結或書籤會顯示 `登入連結無效`。請用最新一次啟動印出的連結，或在 `.env` 設 `AIWFF_RUNTIME_TOKEN` 固定連結。
-   - 輸出導到 log 檔、不是終端機時，log 裡只有遮罩版連結，完整連結在 `data/webui_login_url.txt`。
-2. 如果有接 Telegram，傳任意訊息給你的 bot。
-3. 確認 WebUI 出現新任務。
-4. 等 Telegram 或 WebUI 顯示完成。
-5. 在任務詳情裡找到 artifact 路徑。
+- 用瀏覽器打開終端機印出的登入連結（`登入 WebUI：http://127.0.0.1:3100/?token=...`）。沒用登入連結也看得到畫面，但對話分頁不能建立任務。
+- 之後再回來：沒設 `AIWFF_RUNTIME_TOKEN` 時，每次重啟都會換新 token，舊連結或書籤會顯示 `登入連結無效`。請用最新一次啟動印出的連結，或在 `.env` 設 `AIWFF_RUNTIME_TOKEN` 固定連結。
+- 輸出導到 log 檔、不是終端機時，log 裡只有遮罩版連結，完整連結在 `data/webui_login_url.txt`。
+
+### 怎麼確認現在不是 mock
+
+1. **看開關。** 畫面最上面和「HUD 儀表」分頁都有「模式」。`claude（真實 worker）` 代表兩個開關都對了；`mock（示範）` 代表還在 mock。`http://127.0.0.1:3100/api/settings` 也看得到同一個值：`"worker_mode": "claude"` 或 `"mock"`。這個值只反映設定，不能證明 Claude CLI 跑得動或已經登入。
+2. **看真的回答。** 在「對話 / 新任務」分頁送一句 `你好，你是誰？`。`AIWFF_MODE=both`（`.env.example` 的值）時這是聊天，會用到你的 Claude 額度。mock 的回覆固定以 `（mock）收到你的訊息` 開頭；真的回覆會回答問題。看到 `chat reply failed: …` 代表已經離開 mock，但呼叫 Claude 失敗，原因寫在後面。
+3. **看任務產出。** mock worker 寫的是 `data/artifacts/<task_id>.result.json`，內容有 `Mock worker completed task: …`。Claude worker 寫的是 `data/artifacts/<task_id>.result.md`。
+
+還是顯示 mock 時：
+
+- 兩行都要改，而且改完要重開 runtime。
+- 終端機裡已經有值的環境變數優先於 `.env`。之前在這個終端機設過 `MOCK_WORKER=1` 的話，開一個新的終端機再跑。
+- `npm run demo` 不管 `.env` 怎麼寫都用 mock worker，不能拿來判斷真 Claude 有沒有接上。
+
+> **已知限制。** 聊天和任務走不同的路，聊天會回不代表任務做得完。任務 worker 跑的是 `claude --print`，跳出權限確認時沒有人能按。你的 Claude CLI 設定如果沒有先允許寫檔，任務可能停在 `failed`，原因是 `no artifact produced`。這代表結果檔沒寫出來，不代表你還在 mock。
+
+### 接 Telegram
+
+選填，跟用哪一種 worker 無關。編輯 `.env` 後重開：
+
+```env
+TG_BOT_TOKEN=<your_bot_token>
+ADMIN_TG_CHAT_ID=<your_chat_id>
+```
+
+兩個值怎麼拿，見 [Telegram Bot 設定](#telegram-bot-設定)。接著檢查：
+
+1. 對你的 bot 傳 `/task` 加一句簡短的要求。`AIWFF_MODE=both` 時，一般訊息通常直接聊天回答，不會建任務。
+2. 確認 WebUI 出現新任務。
+3. 等 Telegram 通知。
+4. 在任務詳情裡找到 artifact 路徑。
+
+### 重新檢查，或回到 mock
 
 之後要再檢查安裝，重跑快速開始那段的最後三行（`npm run doctor`、`npm run demo`、`npm run verify-demo`）。
 
-只想跑 mock，不呼叫 Claude CLI：
+只想跑 mock，不呼叫 Claude CLI，設這行後重開：
 
 ```env
 MOCK_WORKER=1

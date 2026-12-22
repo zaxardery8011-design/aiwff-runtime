@@ -140,7 +140,7 @@ Notes:
 - Node.js >= 18 and `git` are the only prerequisites. There is no `npm install` step — this repo has zero external dependencies.
 - Windows PowerShell runs the same block as-is (`cp` is an alias for `Copy-Item`, verified on PowerShell 5.1 and 7).
 - `npm run doctor` may warn that port `3100` is in use. `npm run demo` picks a free port by itself, so the block still completes.
-- To go beyond mock — Telegram, real Claude CLI worker — edit `.env` using the field list in [`.env.example`](.env.example) and the [Configuration](#configuration) table, then run `npm start` and open `http://127.0.0.1:3100`. Never commit real tokens.
+- To go beyond mock, follow [Connect real Claude](#connect-real-claude) and [Connect Telegram](#connect-telegram) below. All fields are listed in [`.env.example`](.env.example) and the [Configuration](#configuration) table. After editing `.env`, run `npm start` and open the login link it prints. Never commit real tokens.
 
 Prerequisites:
 
@@ -150,14 +150,16 @@ Prerequisites:
 | Claude CLI | `claude --version` for real worker mode |
 | Telegram Bot Token | Create one with `@BotFather` for Telegram mode |
 
-Telegram + real Claude CLI. Do the Quick Start block above first, then in the same folder edit `.env`:
+### Connect real Claude
+
+Do the Quick Start block above first and make sure `claude --version` works in the same terminal. Then edit these two lines in `.env`. Both are needed; with only one of them changed, the runtime stays on mock.
 
 ```env
-TG_BOT_TOKEN=<your_bot_token>
-ADMIN_TG_CHAT_ID=<your_chat_id>
+MOCK_WORKER=
+ENABLE_REAL_CLAUDE_WORKER=1
 ```
 
-Start the runtime:
+Leave `AIWFF_WORKER_PROVIDER` empty. `.env` is read only at startup, so stop the runtime if it is running, then start it:
 
 ```bash
 npm start
@@ -165,19 +167,47 @@ npm start
 
 > **Custom port / Windows note:** the default port is `3100`. To use another port: `PORT=3200 npm start` (bash / macOS / Linux). On **Windows PowerShell** the inline `VAR=value command` form does not work; run `$env:PORT=3200; npm start` instead.
 
-Then verify it:
+Open the WebUI:
 
-1. Open the login link printed in the terminal (`登入 WebUI：http://127.0.0.1:3100/?token=...`). Without it the WebUI still loads, but the chat tab cannot create tasks.
-   - Coming back later: if `AIWFF_RUNTIME_TOKEN` is not set, every restart makes a new token, so an old link or bookmark shows `登入連結無效`. Use the link printed by the latest start, or set `AIWFF_RUNTIME_TOKEN` in `.env` to keep the same link.
-   - When the output goes to a log file instead of a terminal, the log only shows a masked link. The full link is in `data/webui_login_url.txt`.
-2. Send any message to your Telegram Bot.
-3. Confirm a new task appears in the WebUI.
-4. Wait for the Telegram completion notice.
-5. Inspect the artifact path shown in the task detail panel.
+- Open the login link printed in the terminal (`登入 WebUI：http://127.0.0.1:3100/?token=...`). Without it the WebUI still loads, but the chat tab cannot create tasks.
+- Coming back later: if `AIWFF_RUNTIME_TOKEN` is not set, every restart makes a new token, so an old link or bookmark shows `登入連結無效`. Use the link printed by the latest start, or set `AIWFF_RUNTIME_TOKEN` in `.env` to keep the same link.
+- When the output goes to a log file instead of a terminal, the log only shows a masked link. The full link is in `data/webui_login_url.txt`.
+
+### Check that you are not on mock
+
+1. **Check the switches.** The top bar and the `HUD 儀表` tab show the mode (`模式`). `claude（真實 worker）` means both switches are on; `mock（示範）` means you are still on mock. `http://127.0.0.1:3100/api/settings` shows the same value as `"worker_mode": "claude"` or `"mock"`. This value only reflects your settings. It does not prove that Claude CLI can run or is logged in.
+2. **Check a real answer.** In the `對話 / 新任務` tab, send `你好，你是誰？`. With `AIWFF_MODE=both` (the value in `.env.example`) this is a chat message and uses your Claude quota. A mock reply always starts with `（mock）收到你的訊息`. A real reply answers the question. `chat reply failed: …` means the runtime left mock but the Claude call failed; the rest of the line is the reason.
+3. **Check a task result.** The mock worker writes `data/artifacts/<task_id>.result.json` containing `Mock worker completed task: …`. The Claude worker writes `data/artifacts/<task_id>.result.md`.
+
+If it still says mock:
+
+- Both lines must be changed, and the runtime must be restarted after the edit.
+- A non-empty variable in your shell wins over `.env`. If you set `MOCK_WORKER=1` in that terminal earlier, open a new terminal.
+- `npm run demo` always uses the mock worker, whatever `.env` says. It cannot tell you whether real Claude works.
+
+> **Known limit:** chat and tasks are different paths, so a working chat does not prove that tasks work. The task worker runs `claude --print`, where nobody can answer a permission prompt. If your Claude CLI settings do not already allow writing files, a task can end as `failed` with `no artifact produced`. That means the result file was not written; it does not mean you are on mock.
+
+### Connect Telegram
+
+Optional, and independent of the worker mode. Edit `.env`, then restart:
+
+```env
+TG_BOT_TOKEN=<your_bot_token>
+ADMIN_TG_CHAT_ID=<your_chat_id>
+```
+
+See [TG Bot Setup](#tg-bot-setup) for how to get both values. Then verify it:
+
+1. Send `/task` followed by a short request to your Telegram Bot. With `AIWFF_MODE=both`, a plain message normally gets a chat answer instead of creating a task.
+2. Confirm a new task appears in the WebUI.
+3. Wait for the Telegram notice.
+4. Inspect the artifact path shown in the task detail panel.
+
+### Re-check or go back to mock
 
 To re-check the install later, run the last three lines of the Quick Start block again (`npm run doctor`, `npm run demo`, `npm run verify-demo`).
 
-For a mock-only run without Claude CLI execution, set:
+For a mock-only run without Claude CLI execution, set this and restart:
 
 ```env
 MOCK_WORKER=1
