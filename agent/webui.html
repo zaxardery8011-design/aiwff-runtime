@@ -1446,11 +1446,17 @@
       return '<span class="status ' + statusClass(status) + '" title="' + escapeHtml(status || 'unknown') + '">' + escapeHtml(statusText(status)) + '</span>';
     }
 
+    // 日期／時間／數字一律跟介面語言（<html lang>），不跟瀏覽器、也不各處寫死。
+    function uiLocale() {
+      var el = typeof document !== 'undefined' && document && document.documentElement;
+      return (el && el.lang) || 'zh-TW';
+    }
+
     function fmtDate(value) {
       if (!value) return '-';
       var date = new Date(value);
       if (Number.isNaN(date.getTime())) return String(value);
-      return date.toLocaleString();
+      return date.toLocaleString(uiLocale(), { hour12: false });
     }
 
     // 相對時間（借鏡 Claude-Code-Agent-Monitor：監控面板顯示「N 秒前」比絕對時戳更好掃）
@@ -1514,7 +1520,7 @@
     }
 
     function timeMeta(label) {
-      return label + ' · ' + new Date().toLocaleTimeString('zh-TW', { hour12: false });
+      return label + ' · ' + new Date().toLocaleTimeString(uiLocale(), { hour12: false });
     }
 
     function safeChatRole(role) {
@@ -2598,7 +2604,7 @@
 
     function fmtClock(ts) {
       if (!Number.isFinite(ts)) return '—';
-      return new Date(ts).toLocaleTimeString('zh-TW', { hour12: false });
+      return new Date(ts).toLocaleTimeString(uiLocale(), { hour12: false });
     }
 
     function fmtRelative(ts, baseMs) {
@@ -2850,7 +2856,7 @@
     }
 
     function fmtCount(value) {
-      return Number(value).toLocaleString('en-US');
+      return Number(value).toLocaleString(uiLocale());
     }
 
     function fmtMetric(kind, value, currency) {
@@ -3078,7 +3084,7 @@
         line.textContent = '';
         return;
       }
-      var at = new Date(state.loadError.ms).toLocaleTimeString('zh-TW', { hour12: false });
+      var at = new Date(state.loadError.ms).toLocaleTimeString(uiLocale(), { hour12: false });
       line.textContent = '讀取失敗 ' + at + '：' + (state.loadError.message || '未知原因') +
         (state.lastSyncMs ? '（畫面保留上次成功的資料：' + fmtAgo(state.lastSyncMs) + '）' : '');
       line.hidden = false;
@@ -3356,7 +3362,7 @@
 
     function tickClock() {
       var now = new Date();
-      setText('hud-clock', now.toLocaleTimeString([], { hour12: false }));
+      setText('hud-clock', now.toLocaleTimeString(uiLocale(), { hour12: false }));
       updateSyncChip();
       tickElapsed();
     }
