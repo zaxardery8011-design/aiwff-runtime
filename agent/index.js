@@ -4090,6 +4090,16 @@ function isAllowedHostHeader(hostHeader, localPort) {
   return ALLOWED_LOOPBACK_HOSTNAMES.has(match[1]) && Number(match[2]) === Number(localPort);
 }
 
+// 路徑上的名稱解不開（例如 %E0%A4 這種斷掉的編碼）就當成找不到：回 null 讓呼叫端走既有的 404，
+// 不讓 decodeURIComponent 的 URIError 一路拋到外層變成 500。
+function decodePathSegment(raw) {
+  try {
+    return decodeURIComponent(raw);
+  } catch (_) {
+    return null;
+  }
+}
+
 async function handleRequest(req, res) {
   const localPort = req.socket && req.socket.localPort ? req.socket.localPort : PORT;
   if (!isAllowedHostHeader(req.headers.host, localPort)) {
@@ -4155,7 +4165,8 @@ async function handleRequest(req, res) {
 
   const memoryMatch = url.pathname.match(/^\/api\/memory\/([^/]+)$/);
   if (req.method === 'GET' && memoryMatch) {
-    const document = readMemoryDocument(decodeURIComponent(memoryMatch[1]));
+    const memoryName = decodePathSegment(memoryMatch[1]);
+    const document = memoryName === null ? null : readMemoryDocument(memoryName);
     if (!document) {
       sendJson(res, 404, { ok: false, error: '找不到記憶文件' });
       return;
@@ -4330,9 +4341,9 @@ async function handleRequest(req, res) {
 
   const progressMatch = url.pathname.match(/^\/api\/tasks\/([^/]+)\/progress$/);
   if (req.method === 'GET' && progressMatch) {
-    const id = decodeURIComponent(progressMatch[1]);
+    const id = decodePathSegment(progressMatch[1]);
     const limit = normalizeProgressLimit(url.searchParams.get('limit'));
-    const lines = readProgressLines(id, limit);
+    const lines = id === null ? null : readProgressLines(id, limit);
     if (!lines) {
       sendJson(res, 404, { ok: false, error: '找不到進度紀錄' });
       return;
