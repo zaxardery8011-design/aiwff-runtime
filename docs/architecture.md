@@ -107,7 +107,7 @@ CLAUDE_BYPASS_APPROVALS=1
 AIWFF_ALLOW_DANGEROUS_CLAUDE_BYPASS=1
 ```
 
-If `CLAUDE_BYPASS_APPROVALS` is set alone, the daemon ignores it and logs a `SECURITY WARNING`. Real Claude workers start in `data/workspaces/<task_id>` instead of the repository root, receive `--add-dir data/artifacts`, and default to `--disallowedTools Bash,PowerShell`. `AIWFF_CLAUDE_ALLOWED_TOOLS` can explicitly pass an allowlist through `--allowedTools`.
+If `CLAUDE_BYPASS_APPROVALS` is set alone, the daemon ignores it and logs a `SECURITY WARNING`. Real Claude workers start in `data/workspaces/<task_id>` instead of the repository root, receive `--add-dir data/artifacts`, and default to `--disallowedTools Bash,PowerShell`. `AIWFF_CLAUDE_ALLOWED_TOOLS` can explicitly pass an allowlist through `--allowedTools`. When `AIWFF_CLAUDE_ALLOWED_TOOLS` is unset, the default is `acceptEdits`, which auto-accepts file edits.
 
 ## Runtime Guardrails
 

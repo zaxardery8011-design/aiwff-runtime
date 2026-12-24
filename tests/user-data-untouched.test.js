@@ -10,11 +10,20 @@ const test = require('node:test');
 
 const ROOT_DIR = path.resolve(__dirname, '..');
 const SKIP = new Set(['data', '.git', 'node_modules']);
+const { removeOwnedTempDir } = require('../scripts/owned-temp');
+
+function isSecretName(name) {
+  if (name === '.env.example') return false;
+  const lower = String(name).toLowerCase();
+  if (lower === '.env' || lower.startsWith('.env.')) return true;
+  if (lower.endsWith('.pem') || lower.endsWith('.key') || lower.endsWith('.p12') || lower.endsWith('.pfx')) return true;
+  return false;
+}
 
 function copyTree(src, dst) {
   fs.mkdirSync(dst, { recursive: true });
   for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
-    if (SKIP.has(entry.name) || entry.isSymbolicLink()) continue;
+    if (SKIP.has(entry.name) || entry.isSymbolicLink() || isSecretName(entry.name)) continue;
     const from = path.join(src, entry.name);
     const to = path.join(dst, entry.name);
     if (entry.isDirectory()) copyTree(from, to);
@@ -31,6 +40,7 @@ test(
   { skip: process.env.AIWFF_ISOLATED_RUNNER === '1', timeout: 1500000 },
   () => {
     const copy = fs.mkdtempSync(path.join(os.tmpdir(), 'aiwff-user-data-'));
+    try {
     copyTree(ROOT_DIR, copy);
     const dataDir = path.join(copy, 'data', 'keep');
     fs.mkdirSync(dataDir, { recursive: true });
@@ -75,5 +85,8 @@ test(
       true,
       `runner did not finish the suite (exit ${result.status})\n${tail}`,
     );
+    } finally {
+      removeOwnedTempDir(copy, 'aiwff-user-data-');
+    }
   },
 );

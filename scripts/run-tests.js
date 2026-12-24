@@ -1,26 +1,90 @@
 'use strict';
 // npm test 在暫存複本裡跑，不讀、不改呼叫端的 data/。
-const { spawnSync } = require('node:child_process');
+// 複本只含測試要的白名單；.env、.env.*（.env.example 除外）和金鑰檔不進複本。
+// 跑完、失敗、Ctrl+C 都刪掉複本。刪不掉就印出路徑。
+const { spawn, spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { removeOwnedTempDir } = require('./owned-temp');
 
 const ROOT = path.resolve(__dirname, '..');
-const SKIP = new Set(['data', '.git', 'node_modules']);
+const COPY_DIRS = new Set(['.github', 'agent', 'docs', 'examples', 'memory', 'schemas', 'scripts', 'templates', 'tests']);
+const COPY_FILES = new Set([
+  '.env.example',
+  '.gitattributes',
+  '.gitignore',
+  '.ip-redline-terms.local.json.example',
+  'AGENTS.md',
+  'CHANGELOG.md',
+  'CLAUDE.md',
+  'INSTALL_AI.md',
+  'LICENSE',
+  'README.md',
+  'README.zh-TW.md',
+  'SECURITY.md',
+  'config.example.json',
+  'install.ps1',
+  'package.json',
+]);
 
-function copyTree(src, dst) {
+function isSecretName(name) {
+  if (name === '.env.example') return false;
+  const lower = String(name).toLowerCase();
+  if (lower === '.env' || lower.startsWith('.env.')) return true;
+  if (lower.endsWith('.pem') || lower.endsWith('.key') || lower.endsWith('.p12') || lower.endsWith('.pfx') || lower.endsWith('.kdbx')) return true;
+  if (lower === 'id_rsa' || lower === 'id_dsa' || lower === 'id_ecdsa' || lower === 'id_ed25519') return true;
+  if (lower === 'credentials.json' || lower === 'secrets.json') return true;
+  return false;
+}
+
+function copyAllowed(src, dst, top) {
   fs.mkdirSync(dst, { recursive: true });
   for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
-    if (SKIP.has(entry.name) || entry.isSymbolicLink()) continue;
+    if (entry.isSymbolicLink() || isSecretName(entry.name)) continue;
+    if (top) {
+      const allowed = entry.isDirectory() ? COPY_DIRS.has(entry.name) : entry.isFile() && COPY_FILES.has(entry.name);
+      if (!allowed) continue;
+    }
     const from = path.join(src, entry.name);
     const to = path.join(dst, entry.name);
-    if (entry.isDirectory()) copyTree(from, to);
+    if (entry.isDirectory()) copyAllowed(from, to, false);
     else if (entry.isFile()) fs.copyFileSync(from, to);
   }
 }
 
 const dest = fs.mkdtempSync(path.join(os.tmpdir(), 'aiwff-tests-'));
-copyTree(ROOT, dest);
+let removed = false;
+let current = null;
+let stopping = false;
+
+function removeDest() {
+  if (removed) return;
+  removed = true;
+  removeOwnedTempDir(dest, 'aiwff-tests-');
+}
+
+function killCurrent() {
+  if (!current || !current.pid) return;
+  if (process.platform === 'win32') {
+    spawnSync('taskkill', ['/PID', String(current.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
+    return;
+  }
+  try { current.kill('SIGTERM'); } catch (_) {}
+}
+
+function stopFromSignal(code) {
+  if (stopping) return;
+  stopping = true;
+  killCurrent();
+  removeDest();
+  process.exit(code);
+}
+
+process.on('SIGINT', () => stopFromSignal(130));
+process.on('SIGTERM', () => stopFromSignal(143));
+process.on('SIGBREAK', () => stopFromSignal(149));
+process.on('exit', () => removeDest());
 
 const steps = [
   ['tests/chat-task-link.test.js', '--snapshot-repo-data'],
@@ -50,6 +114,7 @@ const steps = [
   ['--test', 'tests/user-data-untouched.test.js'],
   ['--test', 'tests/claude-settings-isolation.test.js'],
   ['--test', 'tests/claude-result-file.test.js'],
+  ['--test', 'tests/owned-temp.test.js'],
 ];
 
 const env = {
@@ -58,16 +123,43 @@ const env = {
   AIWFF_CALLER_REPO: ROOT,
 };
 
-const failed = [];
-for (const args of steps) {
-  const result = spawnSync(process.execPath, args, { cwd: dest, env, stdio: 'inherit' });
-  if (result.status !== 0) {
-    const line = `test step failed (${result.status == null ? 'null' : result.status}): node ${args.join(' ')}`;
-    process.stderr.write(`${line}\n`);
-    failed.push(line);
+function runStep(args) {
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, args, { cwd: dest, env, stdio: 'inherit' });
+    current = child;
+    let settled = false;
+    const finish = (code) => {
+      if (settled) return;
+      settled = true;
+      if (current === child) current = null;
+      resolve(code);
+    };
+    child.on('error', () => finish(1));
+    child.on('close', (code) => finish(code === 0 ? 0 : (code == null ? 1 : code)));
+  });
+}
+
+process.stderr.write(`test copy: ${dest}\n`);
+copyAllowed(ROOT, dest, true);
+
+(async () => {
+  const failed = [];
+  for (const args of steps) {
+    if (stopping) break;
+    const status = await runStep(args);
+    if (status !== 0) {
+      const line = `test step failed (${status}): node ${args.join(' ')}`;
+      process.stderr.write(`${line}\n`);
+      failed.push(line);
+    }
   }
-}
-if (failed.length) {
-  process.stderr.write(`test steps failed: ${failed.length}\n`);
+  removeDest();
+  if (failed.length) {
+    process.stderr.write(`test steps failed: ${failed.length}\n`);
+    process.exit(1);
+  }
+})().catch((error) => {
+  process.stderr.write(`${error && error.stack ? error.stack : error}\n`);
+  removeDest();
   process.exit(1);
-}
+});

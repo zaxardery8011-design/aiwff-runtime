@@ -2,13 +2,14 @@ const http = require('http');
 const https = require('https');
 const fs = require('fs');
 const path = require('path');
-const { spawn } = require('child_process');
+const { spawn, spawnSync } = require('child_process');
 const crypto = require('crypto');
 const os = require('os');
 const { route: routeConversationMessage, normalizeMode: normalizeChatMode } = require('./chat-router');
 const conversationStore = require('./conversation-store');
 const botRegistry = require('./bots');
 const claudeSettings = require('./claude-settings');
+const { removeOwnedTempDir } = require('../scripts/owned-temp');
 
 const ROOT_DIR = path.resolve(__dirname, '..');
 loadDotEnv();
@@ -2106,6 +2107,9 @@ function appendClaudeBoundaryArgs(args) {
 }
 
 function spawnClaudeProcess(claudeCmd, args, optionsOverride = {}) {
+  if (process.platform === 'win32') {
+    ensureWinKillTree();
+  }
   const options = {
     cwd: optionsOverride.cwd || ROOT_DIR,
     stdio: ['pipe', 'pipe', 'pipe'],
@@ -2163,12 +2167,12 @@ function spawnClaudeWorker(task, attempt = 1) {
   let timedOut = false;
   const timer = setTimeout(() => {
     timedOut = true;
+    // 先停整棵行程再記帳。慢的 taskkill 會讓下一個 1.2 秒步驟在空檔寫進 checkpoint。
+    killProcessTree(child);
     const blockedTask = markTaskBlockedByTimeout(task.id, runningTask, phaseTracker);
     if (blockedTask) {
       onTaskSettled(blockedTask);
     }
-    // Windows 上 child 是包在外面的 cmd.exe，只殺它的話真正的 worker 會留下來繼續寫同一個 workspace。
-    killProcessTree(child);
   }, timeoutMs);
 
   pipeStdoutProgress(task.id, child.stdout);
@@ -2367,20 +2371,148 @@ function liveWorkerPid(taskId) {
   return isPidAlive(pid) ? pid : null;
 }
 
-// child.kill() 在 Windows 只殺最上層行程，agy 生出的子行程會變孤兒；逾時要殺整棵樹。
+// child.kill() 在 Windows 只殺最上層行程。cmd.exe 包住的 node 會繼續寫檔，
+// 而每次重新啟動 taskkill 或小程式常要一秒以上，2 秒逾時擋不住下一個 1.2 秒步驟。
+// 小程式在 worker 啟動前就常駐，逾時只送 pid，由它 TerminateProcess 整棵行程樹。
+const WIN_KILL_SOURCE = path.join(ROOT_DIR, 'scripts', 'win-kill-tree.cs');
+let winKillFd = 0;
+let winKillFailed = false;
+
+function findCsc() {
+  const windir = process.env.WINDIR || process.env.SystemRoot || 'C:\\Windows';
+  const candidates = [
+    path.join(windir, 'Microsoft.NET', 'Framework64', 'v4.0.30319', 'csc.exe'),
+    path.join(windir, 'Microsoft.NET', 'Framework', 'v4.0.30319', 'csc.exe'),
+  ];
+  return candidates.find((candidate) => {
+    try {
+      return fs.existsSync(candidate);
+    } catch (_) {
+      return false;
+    }
+  }) || null;
+}
+
+function readPipeLine(fd) {
+  let text = '';
+  const buf = Buffer.alloc(128);
+  while (text.indexOf('\n') === -1 && text.length < 256) {
+    const n = fs.readSync(fd, buf, 0, buf.length, null);
+    if (n <= 0) break;
+    text += buf.slice(0, n).toString();
+  }
+  return text;
+}
+
+function ensureWinKillTree() {
+  if (process.platform !== 'win32') {
+    return 0;
+  }
+  if (winKillFd || winKillFailed) {
+    return winKillFd;
+  }
+  try {
+    const source = fs.readFileSync(WIN_KILL_SOURCE);
+    const hash = crypto.createHash('sha256').update(source).digest('hex').slice(0, 16);
+    const dir = path.join(os.tmpdir(), 'aiwff-win-kill-tree', hash);
+    const exe = path.join(dir, 'WinKillTree.exe');
+    if (!fs.existsSync(exe)) {
+      const csc = findCsc();
+      if (!csc) {
+        winKillFailed = true;
+        return 0;
+      }
+      fs.mkdirSync(dir, { recursive: true });
+      const sourcePath = path.join(dir, 'win-kill-tree.cs');
+      fs.writeFileSync(sourcePath, source);
+      const compiled = spawnSync(csc, ['/nologo', '/optimize+', '/r:System.Core.dll', '/target:exe', `/out:${exe}`, sourcePath], {
+        windowsHide: true,
+        stdio: 'ignore',
+        timeout: 60000,
+      });
+      if (compiled.status !== 0 || !fs.existsSync(exe)) {
+        logStderr('win-kill-tree compile failed', `status=${compiled.status}`);
+        winKillFailed = true;
+        return 0;
+      }
+    }
+    const pipeName = `aiwff-win-kill-${process.pid}`;
+    const server = spawn(exe, ['serve', pipeName], { windowsHide: true, stdio: 'ignore' });
+    // 測試行程沒有別的 handle 時，這個常駐小程式不該把 node 掛住。
+    server.unref();
+    const pipePath = `\\\\.\\pipe\\${pipeName}`;
+    const deadline = Date.now() + 8000;
+    let fd = 0;
+    let lastError = null;
+    while (!fd && Date.now() < deadline && server.exitCode === null) {
+      try {
+        fd = fs.openSync(pipePath, 'r+');
+      } catch (error) {
+        lastError = error;
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+      }
+    }
+    if (!fd) {
+      logStderr('win-kill-tree pipe failed', lastError || 'server exited');
+      winKillFailed = true;
+      return 0;
+    }
+    const ready = readPipeLine(fd);
+    if (ready.indexOf('ready') !== 0) {
+      logStderr('win-kill-tree pipe not ready', ready);
+      try { fs.closeSync(fd); } catch (_) {}
+      winKillFailed = true;
+      return 0;
+    }
+    winKillFd = fd;
+    return fd;
+  } catch (error) {
+    logStderr('win-kill-tree unavailable', error);
+    winKillFailed = true;
+    return 0;
+  }
+}
+
+process.on('exit', () => {
+  if (!winKillFd) return;
+  try { fs.closeSync(winKillFd); } catch (_) {}
+});
+
 function killProcessTree(child) {
   if (!child || !child.pid) {
     return;
   }
   if (process.platform === 'win32') {
-    const killer = spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
-    killer.on('error', () => child.kill());
+    const fd = ensureWinKillTree();
+    if (fd) {
+      try {
+        fs.writeSync(fd, `${child.pid}\n`);
+        const ack = readPipeLine(fd);
+        const count = Number((ack.match(/^ok (\d+)/) || [])[1]);
+        if (ack.indexOf('ok') === 0 && (count > 0 || !isPidAlive(child.pid))) {
+          return;
+        }
+      } catch (error) {
+        logStderr('win-kill-tree pipe kill failed', error);
+      }
+    }
+    const fallback = spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
+      windowsHide: true,
+      stdio: 'ignore',
+      timeout: 15000,
+    });
+    if (fallback.error) {
+      try { child.kill(); } catch (_) {}
+    }
     return;
   }
-  child.kill();
+  try { child.kill(); } catch (_) {}
 }
 
 function spawnAgyWorker(task, attempt = 1) {
+  if (process.platform === 'win32') {
+    ensureWinKillTree();
+  }
   ensureDirectories();
   const agyCmd = process.env.AGY_CMD || 'agy';
   const runningTask = updateTaskStatus(task, 'running');
@@ -2416,11 +2548,11 @@ function spawnAgyWorker(task, attempt = 1) {
   let timedOut = false;
   const timer = setTimeout(() => {
     timedOut = true;
+    killProcessTree(child);
     const blockedTask = markTaskBlockedByTimeout(task.id, runningTask, phaseTracker);
     if (blockedTask) {
       onTaskSettled(blockedTask);
     }
-    killProcessTree(child);
   }, timeoutMs);
 
   pipeStdoutProgress(task.id, child.stdout);
@@ -3094,9 +3226,17 @@ function buildOpenAIChatMessages(text, history = [], bot) {
 function runClaudeChat(text, history = [], bot) {
   const claudeCmd = process.env.CLAUDE_CMD || 'claude';
   const prompt = buildClaudeChatPrompt(text, history, bot);
+  // cwd 放系統暫存目錄：不在 repo 裡，也就不會載入任務用的 CLAUDE.md（那份要求「動手執行」）。
+  const cwd = claudeChatCwd();
   return new Promise((resolve, reject) => {
-    // cwd 放系統暫存目錄：不在 repo 裡，也就不會載入任務用的 CLAUDE.md（那份要求「動手執行」）。
-    const child = spawnClaudeProcess(claudeCmd, buildClaudeChatArgsForBot(bot), { cwd: claudeChatCwd() });
+    let child;
+    try {
+      child = spawnClaudeProcess(claudeCmd, buildClaudeChatArgsForBot(bot), { cwd });
+    } catch (error) {
+      removeOwnedTempDir(cwd, 'aiwff-chat-');
+      reject(error);
+      return;
+    }
     let stdout = '';
     let stderr = '';
     let settled = false;
@@ -3106,6 +3246,8 @@ function runClaudeChat(text, history = [], bot) {
       }
       settled = true;
       clearTimeout(timer);
+      // 回覆或錯誤已經在參數裡，才刪這一輪的暫存夾。
+      removeOwnedTempDir(cwd, 'aiwff-chat-');
       if (error) {
         reject(error);
       } else {
