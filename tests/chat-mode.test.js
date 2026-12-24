@@ -455,6 +455,8 @@ test('Claude 聊天參數：無工具、單輪、不吃 bypass，cwd 不在 repo
     'dontAsk',
     '--strict-mcp-config',
     '--no-session-persistence',
+    '--setting-sources',
+    '',
   ]);
 });
 

@@ -372,6 +372,10 @@ test('real worker spawn is scoped to a per-task workspace and logs args/cwd', as
       '--print',
       '--add-dir',
       path.join(DATA_DIR, 'artifacts'),
+      '--setting-sources',
+      '',
+      '--permission-mode',
+      'acceptEdits',
       '--disallowedTools',
       'Bash,PowerShell',
     ]);
@@ -413,6 +417,8 @@ test('dangerous Claude bypass requires explicit double opt-in and emits a warnin
       '--print',
       '--add-dir',
       path.join(DATA_DIR, 'artifacts'),
+      '--setting-sources',
+      '',
       '--disallowedTools',
       'Bash,PowerShell',
     ]);

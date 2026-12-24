@@ -33,7 +33,7 @@ const OLD_PERSONA_LINE = '你是用戶的本地 AI 助理，現在是聊天模�
 const SAFETY_LINE =
   '這條路徑沒有工具、不能讀寫檔案，也不會建立任務；不要假裝做了任何事。用戶要你動手做事時，請他改用 /task 開頭。';
 // 審查 F6 的寫死陣列：拿預期值比，不拿函式自己的輸出比。
-const BASE_CHAT_ARGV = ['--print', '--tools', '', '--permission-mode', 'dontAsk', '--strict-mcp-config', '--no-session-persistence'];
+const BASE_CHAT_ARGV = ['--print', '--tools', '', '--permission-mode', 'dontAsk', '--strict-mcp-config', '--no-session-persistence', '--setting-sources', ''];
 
 const ALPHA_PERSONA = '你是阿爾法測試人設，回答一律很短。';
 const BETA_PERSONA = '你是貝塔測試人設，喜歡用條列。';

@@ -8,6 +8,7 @@ const os = require('os');
 const { route: routeConversationMessage, normalizeMode: normalizeChatMode } = require('./chat-router');
 const conversationStore = require('./conversation-store');
 const botRegistry = require('./bots');
+const claudeSettings = require('./claude-settings');
 
 const ROOT_DIR = path.resolve(__dirname, '..');
 loadDotEnv();
@@ -1225,6 +1226,56 @@ function artifactResultRef(taskId) {
   return path.relative(ROOT_DIR, artifactResultPath(taskId)).replaceAll(path.sep, '/');
 }
 
+function workspaceResultFile(taskId) {
+  return path.join(taskWorkspacePath(taskId), `${taskId}.result.md`);
+}
+
+// 續跑前把工作資料夾裡上一棒的半成品先送進成果區，讓既有的「改名放到旁邊」接得住。
+// 成果區已經有檔時，工作資料夾那份不能留著：下一棒若安靜結束，會被誤判成做完。
+function parkWorkspaceResult(taskId) {
+  const from = workspaceResultFile(taskId);
+  let stat = null;
+  try {
+    stat = fs.lstatSync(from);
+  } catch (error) {
+    if (error.code === 'ENOENT') return;
+    throw error;
+  }
+  if (!stat.isFile() || stat.isSymbolicLink()) return;
+  const to = artifactResultPath(taskId);
+  if (!fs.existsSync(to)) {
+    fs.mkdirSync(path.dirname(to), { recursive: true });
+    fs.renameSync(from, to);
+    return;
+  }
+  fs.rmSync(from, { force: true });
+}
+
+// 真 Claude 在工作資料夾裡寫得出檔；成果先落在 cwd，這裡搬進 data/artifacts。
+// 連結或已經在成果區的檔不動。搬失敗就當沒有成果，讓任務走原本的失敗路徑。
+function workspaceResultAdopted(taskId) {
+  const from = workspaceResultFile(taskId);
+  const to = artifactResultPath(taskId);
+  try {
+    if (!fs.existsSync(to)) {
+      let stat = null;
+      try {
+        stat = fs.lstatSync(from);
+      } catch (error) {
+        if (error.code !== 'ENOENT') throw error;
+      }
+      if (stat && stat.isFile() && !stat.isSymbolicLink()) {
+        fs.mkdirSync(path.dirname(to), { recursive: true });
+        fs.renameSync(from, to);
+      }
+    }
+  } catch (error) {
+    logStderr('adopt workspace result', error.message);
+    return false;
+  }
+  return fs.existsSync(to);
+}
+
 // 讀取任務產出給 WebUI 對話分頁顯示。task id 必須是 UUID（createTask 用 crypto.randomUUID）；
 // 路徑只由程式組出 data/artifacts/<id>.result.md 或 .result.json，不接受使用者給的路徑。
 const TASK_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -1725,7 +1776,7 @@ ${preferences}
 
 ${buildCheckpointPromptSection(task)}
 
-結果請寫到: ${artifactResultPath(task.id)}
+結果請寫到: ${path.join(taskWorkspacePath(task.id), `${task.id}.result.md`)}
 最後一行必須寫: DONE: <一句話說你完成了什麼>
 ${askQuestions ? QUESTION_PROMPT_SECTION : ''}`;
 }
@@ -1849,6 +1900,7 @@ function previousArtifactPath(taskId, prevSuffix = '.result.prev.md') {
 }
 
 function setAsidePreviousArtifacts(taskId) {
+  parkWorkspaceResult(taskId);
   const moved = [];
   for (const [suffix, prevSuffix] of PREVIOUS_ARTIFACT_SUFFIXES) {
     const current = path.join(ARTIFACTS_DIR, `${taskId}${suffix}`);
@@ -2036,11 +2088,15 @@ function shouldUseDangerousClaudeBypass() {
 }
 
 function appendClaudeBoundaryArgs(args) {
-  args.push('--add-dir', ARTIFACTS_DIR);
+  args.push('--add-dir', ARTIFACTS_DIR, ...claudeSettings.sourceArgs());
 
   const allowedTools = String(process.env.AIWFF_CLAUDE_ALLOWED_TOOLS || '').trim();
   if (allowedTools) {
+    // 使用者點名的工具直接放行。Write 就是結果檔要的那個工具。
     args.push('--allowedTools', allowedTools);
+  } else if (!shouldUseDangerousClaudeBypass()) {
+    // 沒有另外點名時，接受任務工作資料夾裡的寫入，結果檔才寫得出來。
+    args.push('--permission-mode', 'acceptEdits');
   }
 
   const disallowedTools = String(process.env.AIWFF_CLAUDE_DISALLOWED_TOOLS || DEFAULT_CLAUDE_DISALLOWED_TOOLS).trim();
@@ -2053,7 +2109,12 @@ function spawnClaudeProcess(claudeCmd, args, optionsOverride = {}) {
   const options = {
     cwd: optionsOverride.cwd || ROOT_DIR,
     stdio: ['pipe', 'pipe', 'pipe'],
-    env: buildWorkerEnv(),
+    // 聊天、Telegram、任務都走這裡：不讀自動記憶。登入用的變數另外帶，其餘全域設定不進環境。
+    env: {
+      ...buildWorkerEnv(),
+      ...claudeSettings.loginEnv(),
+      CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1',
+    },
   };
   if (process.platform !== 'win32') {
     return spawn(claudeCmd, args, options);
@@ -2153,7 +2214,7 @@ function spawnClaudeWorker(task, attempt = 1) {
       // 兩邊都空就明講「兩條管道都沒輸出」，別讓帳上只剩一個數字。
       const tail = stderr.trim().slice(-1000) || stdout.trim().slice(-1000);
       failureReason = `Claude exited with ${exitReason}: ${tail || 'no stderr or stdout output'}`;
-    } else if (!fs.existsSync(artifactResultPath(task.id))) {
+    } else if (!workspaceResultAdopted(task.id)) {
       // worker 問問題：不算失敗、不重試，停成 blocked 等人回答。
       const question = workerQuestionFromStdout(stdout);
       if (question) {
@@ -2930,7 +2991,11 @@ ${preferences}`.trim();
 // 不帶 --add-dir，也不吃 CLAUDE_BYPASS_APPROVALS（聊天永遠不跳過權限）。
 // 多輪的前文只放進 stdin 的 prompt，這組參數不因為有沒有前文而改變。
 function buildClaudeChatArgs() {
-  return ['--print', '--tools', '', '--permission-mode', 'dontAsk', '--strict-mcp-config', '--no-session-persistence'];
+  return ['--print', '--tools', '', '--permission-mode', 'dontAsk', '--strict-mcp-config', '--no-session-persistence', ...claudeSettings.sourceArgs()];
+}
+
+function claudeChatCwd() {
+  return fs.mkdtempSync(path.join(os.tmpdir(), 'aiwff-chat-'));
 }
 
 // bot 有 model（已在 bots.js 驗過格式）才在固定參數後面加 --model；沒有就跟上面一模一樣。
@@ -3031,7 +3096,7 @@ function runClaudeChat(text, history = [], bot) {
   const prompt = buildClaudeChatPrompt(text, history, bot);
   return new Promise((resolve, reject) => {
     // cwd 放系統暫存目錄：不在 repo 裡，也就不會載入任務用的 CLAUDE.md（那份要求「動手執行」）。
-    const child = spawnClaudeProcess(claudeCmd, buildClaudeChatArgsForBot(bot), { cwd: os.tmpdir() });
+    const child = spawnClaudeProcess(claudeCmd, buildClaudeChatArgsForBot(bot), { cwd: claudeChatCwd() });
     let stdout = '';
     let stderr = '';
     let settled = false;

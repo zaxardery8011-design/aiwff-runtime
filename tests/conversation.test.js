@@ -19,7 +19,7 @@ const AUTH = { 'x-aiwff-runtime-token': TOKEN };
 const TG_CHAT_ID = '-100777';
 const BIN_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'aiwff-conversation-test-bin-'));
 const CONVERSATIONS_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'aiwff-conversation-test-conv-'));
-const CHAT_ARGV = ['--print', '--tools', '', '--permission-mode', 'dontAsk', '--strict-mcp-config', '--no-session-persistence'];
+const CHAT_ARGV = ['--print', '--tools', '', '--permission-mode', 'dontAsk', '--strict-mcp-config', '--no-session-persistence', '--setting-sources', ''];
 const HEADER_RE = /^\[\d\d-\d\d \d\d:\d\d\] /;
 
 const store = require(path.join(ROOT_DIR, 'agent', 'conversation-store.js'));
@@ -342,6 +342,8 @@ test('(a) 同一個 conversation_id 連問兩次：第二次的 stdin 帶第一�
       'dontAsk',
       '--strict-mcp-config',
       '--no-session-persistence',
+      '--setting-sources',
+      '',
     ]);
   }
   assert.deepEqual(CHAT_ARGV, agent.buildClaudeChatArgs());
