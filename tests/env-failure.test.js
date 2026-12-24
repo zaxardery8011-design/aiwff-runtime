@@ -1,3 +1,4 @@
+require('./helpers/sandbox').enter();
 // worker 失敗時判斷是不是環境問題：登入過期、找不到 worker 程式、權限不足、網路不通，
 // 以及「不是環境問題」。環境問題停成 blocked（blocked_reason=environment）並給看得懂的原因，
 // 不燒重試額度（網路例外：先照常重試，用完才停）；不是環境問題的照原本流程標 failed。
@@ -108,11 +109,11 @@ function writeFakeClaude(name, scriptBody) {
   fs.writeFileSync(scriptPath, scriptBody);
   if (process.platform === 'win32') {
     const commandPath = path.join(binDir, `${name}.cmd`);
-    fs.writeFileSync(commandPath, `@echo off\r\n"${process.execPath}" "${scriptPath}" %*\r\n`);
+    fs.writeFileSync(commandPath, `@echo off\r\nif /i "%~1"=="--version" (\r\n  echo 2.1.354\r\n  exit /b 0\r\n)\r\n"${process.execPath}" "${scriptPath}" %*\r\n`);
     return commandPath;
   }
   const commandPath = path.join(binDir, name);
-  fs.writeFileSync(commandPath, `#!/bin/sh\nexec "${process.execPath}" "${scriptPath}" "$@"\n`);
+  fs.writeFileSync(commandPath, `#!/bin/sh\nif [ "$1" = "--version" ]; then\n  echo 2.1.354\n  exit 0\nfi\nexec "${process.execPath}" "${scriptPath}" "$@"\n`);
   fs.chmodSync(commandPath, 0o755);
   return commandPath;
 }

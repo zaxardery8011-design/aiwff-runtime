@@ -1,3 +1,4 @@
+require('./helpers/sandbox').enter();
 // WebUI 一次性登入連結（Jupyter 模式）測試。
 // 在同一個 process 內起 runtime server（不 spawn daemon），每個測試結束自己 close。
 const assert = require('node:assert/strict');

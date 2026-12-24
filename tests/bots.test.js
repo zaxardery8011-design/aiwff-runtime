@@ -1,3 +1,4 @@
+require('./helpers/sandbox').enter();
 // 多個 bot（J3）測試：bot 目錄、聊天人設與固定安全段、--model、GET /api/bots、POST /api/chat 的 bot_id、
 // Telegram 的 /bots 與 /bot、chat_state、WebUI 清單。
 // 同一個 process 內起 runtime server、假 Telegram、假 OpenAI 相容端點（都只綁 127.0.0.1）；不叫真 claude、不連真網路。
@@ -124,11 +125,11 @@ function writeFakeClaude(name, scriptBody) {
   fs.writeFileSync(scriptPath, scriptBody);
   if (process.platform === 'win32') {
     const commandPath = path.join(BIN_DIR, `${name}.cmd`);
-    fs.writeFileSync(commandPath, `@echo off\r\n"${process.execPath}" "${scriptPath}" %*\r\n`);
+    fs.writeFileSync(commandPath, `@echo off\r\nif /i "%~1"=="--version" (\r\n  echo 2.1.354\r\n  exit /b 0\r\n)\r\n"${process.execPath}" "${scriptPath}" %*\r\n`);
     return commandPath;
   }
   const commandPath = path.join(BIN_DIR, name);
-  fs.writeFileSync(commandPath, `#!/bin/sh\nexec "${process.execPath}" "${scriptPath}" "$@"\n`);
+  fs.writeFileSync(commandPath, `#!/bin/sh\nif [ "$1" = "--version" ]; then\n  echo 2.1.354\n  exit 0\nfi\nexec "${process.execPath}" "${scriptPath}" "$@"\n`);
   fs.chmodSync(commandPath, 0o755);
   return commandPath;
 }

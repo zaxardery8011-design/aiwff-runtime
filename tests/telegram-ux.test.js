@@ -1,3 +1,4 @@
+require('./helpers/sandbox').enter();
 // Telegram 聊天體驗（J2）測試：輸入中、人話錯誤、連發緩衝、完成通知帶內容、非文字訊息、設定模式找 chat id。
 // 同一個 process 內起 runtime server 與假 Telegram（只綁 127.0.0.1）；不叫真 claude（用假的 CLI 腳本），不連真網路。
 // 假 CLI 與對話檔都放系統暫存目錄，結束時清掉；自己建的任務檔在 after 裡清掉。
@@ -114,11 +115,11 @@ function writeFakeClaude(name, scriptBody) {
   fs.writeFileSync(scriptPath, scriptBody);
   if (process.platform === 'win32') {
     const commandPath = path.join(BIN_DIR, `${name}.cmd`);
-    fs.writeFileSync(commandPath, `@echo off\r\n"${process.execPath}" "${scriptPath}" %*\r\n`);
+    fs.writeFileSync(commandPath, `@echo off\r\nif /i "%~1"=="--version" (\r\n  echo 2.1.354\r\n  exit /b 0\r\n)\r\n"${process.execPath}" "${scriptPath}" %*\r\n`);
     return commandPath;
   }
   const commandPath = path.join(BIN_DIR, name);
-  fs.writeFileSync(commandPath, `#!/bin/sh\nexec "${process.execPath}" "${scriptPath}" "$@"\n`);
+  fs.writeFileSync(commandPath, `#!/bin/sh\nif [ "$1" = "--version" ]; then\n  echo 2.1.354\n  exit 0\nfi\nexec "${process.execPath}" "${scriptPath}" "$@"\n`);
   fs.chmodSync(commandPath, 0o755);
   return commandPath;
 }

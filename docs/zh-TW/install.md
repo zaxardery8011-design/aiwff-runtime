@@ -319,6 +319,8 @@ AIWFF_CLAUDE_ALLOWED_TOOLS=Write
 
 `AIWFF_CLAUDE_ALLOWED_TOOLS=Write` 會在真 Claude worker 的參數加上 `--allowedTools Write`。這裡放行的是 Claude 的 **Write** 工具：worker 可以新增或覆寫檔案，結果檔才寫得出來。它**不會**放行 `Bash` 或 `PowerShell`（這兩個仍被 `--disallowedTools` 擋著），也不會打開 `--dangerously-skip-permissions`。沒設 `AIWFF_CLAUDE_ALLOWED_TOOLS` 時，預設改成 `acceptEdits`，會自動接受改檔。程式再把結果檔搬到 `data/artifacts/`。
 
+真 worker 還會帶 `--settings`，指向專案裡的 `.aiwff/claude-boundary.json`（不進版控）。內容是 `permissions.blockWritesOutsideWorkingDirectories`。這道擋的是寫到該任務工作資料夾和 `--add-dir` 的 `data/artifacts` 以外的 Write、Edit、NotebookEdit。擋不住一般命令、MCP、hook。`Bash` 和 `PowerShell` 仍在拒絕清單。Claude Code 低於 2.1.317，或 `claude --version` 讀不到，真 worker 不啟動，終端會印出要先升級。把允許工具從 `Write` 改成 `Write(*)` 不是這道牆。
+
 #### 3.3.3 重開 runtime
 
 先按 `Ctrl+C` 停掉原本的 `npm run web`，再跑一次：

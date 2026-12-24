@@ -1,3 +1,4 @@
+require('./helpers/sandbox').enter();
 // WebUI refresh 測試：/api/doctor 回 ok:false 時不能讓整頁變成「連線中斷」。
 // 不用 jsdom：把 webui.html 的主 inline script 丟進 node:vm，配一個最小假 DOM，
 // fetch 轉發到同 process 起的 runtime server（只改寫 /api/doctor 的回應）。

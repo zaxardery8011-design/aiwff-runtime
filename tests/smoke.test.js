@@ -1,3 +1,4 @@
+require('./helpers/sandbox').enter();
 const assert = require('assert');
 const fs = require('fs');
 const net = require('net');

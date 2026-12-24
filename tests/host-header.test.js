@@ -1,3 +1,4 @@
+require('./helpers/sandbox').enter();
 // Host 標頭白名單（防 DNS rebinding）測試。同一個 process 起 runtime server，測完自己 close。
 const assert = require('node:assert/strict');
 const http = require('node:http');

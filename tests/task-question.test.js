@@ -1,3 +1,4 @@
+require('./helpers/sandbox').enter();
 // 任務問問題（J5）測試：worker 缺資訊時停下來問人，使用者在 TG 或 API 回答後帶著答案續跑。
 // 同一個 process 內起 runtime server 與假 Telegram（只綁 127.0.0.1）；任務用假 claude CLI（放系統暫存目錄）或 mock worker，
 // 不連真網路、不叫真 claude。對話、bot、chat_state 一律指到系統暫存目錄，結束時清掉；自己建的任務檔在 after 裡清掉。
@@ -140,11 +141,11 @@ function defineTests() {
     fs.writeFileSync(scriptPath, scriptBody);
     if (process.platform === 'win32') {
       const commandPath = path.join(BIN_DIR, `${name}.cmd`);
-      fs.writeFileSync(commandPath, `@echo off\r\n"${process.execPath}" "${scriptPath}" %*\r\n`);
+      fs.writeFileSync(commandPath, `@echo off\r\nif /i "%~1"=="--version" (\r\n  echo 2.1.354\r\n  exit /b 0\r\n)\r\n"${process.execPath}" "${scriptPath}" %*\r\n`);
       return commandPath;
     }
     const commandPath = path.join(BIN_DIR, name);
-    fs.writeFileSync(commandPath, `#!/bin/sh\nexec "${process.execPath}" "${scriptPath}" "$@"\n`);
+    fs.writeFileSync(commandPath, `#!/bin/sh\nif [ "$1" = "--version" ]; then\n  echo 2.1.354\n  exit 0\nfi\nexec "${process.execPath}" "${scriptPath}" "$@"\n`);
     fs.chmodSync(commandPath, 0o755);
     return commandPath;
   }
@@ -733,6 +734,12 @@ process.stdin.on('end', () => {
     assert.equal(asked.status, 'blocked', JSON.stringify(asked));
     assert.equal(asked.blocked_reason, 'question');
     assert.equal(asked.question, '測試問題');
+    // 任務檔先變成 blocked，worker 行程晚一點才退出。上一棒還活著時續跑會被拒。
+    const pidFile = path.join(WORKSPACES_DIR, taskId, 'WORKER.pid');
+    const pidDeadline = Date.now() + 5000;
+    while (fs.existsSync(pidFile) && Date.now() < pidDeadline) {
+      await sleep(50);
+    }
     const resumed = await resume(taskId, { payload: { answer: 'mock 的答案' } });
     assert.equal(resumed.status, 202, resumed.raw);
     const done = await waitForQuestion(taskId, 1);

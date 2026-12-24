@@ -1,3 +1,4 @@
+require('./helpers/sandbox').enter();
 // 真 Claude 模式（這裡用假 CLI）要寫得出結果檔。
 // 沒有 --permission-mode acceptEdits、也沒有 --allowedTools Write 時，假 CLI 拒絕寫檔。
 const assert = require('node:assert/strict');
@@ -111,11 +112,11 @@ process.stdin.on('end', () => {
   );
   if (process.platform === 'win32') {
     const commandPath = path.join(binDir, 'fake-claude.cmd');
-    fs.writeFileSync(commandPath, `@echo off\r\n"${process.execPath}" "${scriptPath}" %*\r\n`);
+    fs.writeFileSync(commandPath, `@echo off\r\nif /i "%~1"=="--version" (\r\n  echo 2.1.354\r\n  exit /b 0\r\n)\r\n"${process.execPath}" "${scriptPath}" %*\r\n`);
     return commandPath;
   }
   const commandPath = path.join(binDir, 'fake-claude');
-  fs.writeFileSync(commandPath, `#!/bin/sh\nexec "${process.execPath}" "${scriptPath}" "$@"\n`);
+  fs.writeFileSync(commandPath, `#!/bin/sh\nif [ "$1" = "--version" ]; then\n  echo 2.1.354\n  exit 0\nfi\nexec "${process.execPath}" "${scriptPath}" "$@"\n`);
   fs.chmodSync(commandPath, 0o755);
   return commandPath;
 }

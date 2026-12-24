@@ -7,51 +7,9 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { removeOwnedTempDir } = require('./owned-temp');
+const sandbox = require('../tests/helpers/sandbox');
 
 const ROOT = path.resolve(__dirname, '..');
-const COPY_DIRS = new Set(['.github', 'agent', 'docs', 'examples', 'memory', 'schemas', 'scripts', 'templates', 'tests']);
-const COPY_FILES = new Set([
-  '.env.example',
-  '.gitattributes',
-  '.gitignore',
-  '.ip-redline-terms.local.json.example',
-  'AGENTS.md',
-  'CHANGELOG.md',
-  'CLAUDE.md',
-  'INSTALL_AI.md',
-  'LICENSE',
-  'README.md',
-  'README.zh-TW.md',
-  'SECURITY.md',
-  'config.example.json',
-  'install.ps1',
-  'package.json',
-]);
-
-function isSecretName(name) {
-  if (name === '.env.example') return false;
-  const lower = String(name).toLowerCase();
-  if (lower === '.env' || lower.startsWith('.env.')) return true;
-  if (lower.endsWith('.pem') || lower.endsWith('.key') || lower.endsWith('.p12') || lower.endsWith('.pfx') || lower.endsWith('.kdbx')) return true;
-  if (lower === 'id_rsa' || lower === 'id_dsa' || lower === 'id_ecdsa' || lower === 'id_ed25519') return true;
-  if (lower === 'credentials.json' || lower === 'secrets.json') return true;
-  return false;
-}
-
-function copyAllowed(src, dst, top) {
-  fs.mkdirSync(dst, { recursive: true });
-  for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
-    if (entry.isSymbolicLink() || isSecretName(entry.name)) continue;
-    if (top) {
-      const allowed = entry.isDirectory() ? COPY_DIRS.has(entry.name) : entry.isFile() && COPY_FILES.has(entry.name);
-      if (!allowed) continue;
-    }
-    const from = path.join(src, entry.name);
-    const to = path.join(dst, entry.name);
-    if (entry.isDirectory()) copyAllowed(from, to, false);
-    else if (entry.isFile()) fs.copyFileSync(from, to);
-  }
-}
 
 const dest = fs.mkdtempSync(path.join(os.tmpdir(), 'aiwff-tests-'));
 let removed = false;
@@ -90,6 +48,7 @@ const steps = [
   ['tests/chat-task-link.test.js', '--snapshot-repo-data'],
   ['tests/task-question.test.js', '--snapshot-repo-data'],
   ['tests/smoke.test.js'],
+  ['--test', 'tests/sandbox.test.js'],
   ['--test', 'tests/reliability.test.js'],
   ['--test', 'tests/port-bind-exit.test.js'],
   ['--test', 'tests/webui-login.test.js'],
@@ -115,13 +74,15 @@ const steps = [
   ['--test', 'tests/claude-settings-isolation.test.js'],
   ['--test', 'tests/claude-result-file.test.js'],
   ['--test', 'tests/owned-temp.test.js'],
+  ['--test', 'tests/win-kill-tree.test.js'],
+  ['--test', 'tests/claude-boundary.test.js'],
 ];
 
-const env = {
-  ...process.env,
+const env = sandbox.childEnv(process.env, {
+  AIWFF_TEST_SANDBOX: '1',
   AIWFF_ISOLATED_RUNNER: '1',
   AIWFF_CALLER_REPO: ROOT,
-};
+});
 
 function runStep(args) {
   return new Promise((resolve) => {
@@ -140,7 +101,7 @@ function runStep(args) {
 }
 
 process.stderr.write(`test copy: ${dest}\n`);
-copyAllowed(ROOT, dest, true);
+sandbox.copyRepo(ROOT, dest);
 
 (async () => {
   const failed = [];

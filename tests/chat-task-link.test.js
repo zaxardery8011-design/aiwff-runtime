@@ -1,3 +1,4 @@
+require('./helpers/sandbox').enter();
 // 聊天接任務（J4）測試：任務記住來源對話、結果貼回同一段對話、確認卡（API、TG 按鈕、WebUI）。
 // 同一個 process 內起 runtime server 與假 Telegram（只綁 127.0.0.1）；任務用 mock worker，聊天用假 claude CLI，
 // 不連真網路、不叫真 claude。對話、bot、chat_state 一律指到系統暫存目錄，結束時清掉；自己建的任務檔在 after 裡清掉。
@@ -140,11 +141,11 @@ function defineTests() {
     fs.writeFileSync(scriptPath, scriptBody);
     if (process.platform === 'win32') {
       const commandPath = path.join(BIN_DIR, `${name}.cmd`);
-      fs.writeFileSync(commandPath, `@echo off\r\n"${process.execPath}" "${scriptPath}" %*\r\n`);
+      fs.writeFileSync(commandPath, `@echo off\r\nif /i "%~1"=="--version" (\r\n  echo 2.1.354\r\n  exit /b 0\r\n)\r\n"${process.execPath}" "${scriptPath}" %*\r\n`);
       return commandPath;
     }
     const commandPath = path.join(BIN_DIR, name);
-    fs.writeFileSync(commandPath, `#!/bin/sh\nexec "${process.execPath}" "${scriptPath}" "$@"\n`);
+    fs.writeFileSync(commandPath, `#!/bin/sh\nif [ "$1" = "--version" ]; then\n  echo 2.1.354\n  exit 0\nfi\nexec "${process.execPath}" "${scriptPath}" "$@"\n`);
     fs.chmodSync(commandPath, 0o755);
     return commandPath;
   }

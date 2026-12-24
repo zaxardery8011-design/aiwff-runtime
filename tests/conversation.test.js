@@ -1,3 +1,4 @@
+require('./helpers/sandbox').enter();
 // 聊天對話記憶（J1）測試：同一段對話的前文由 runtime 重播進 prompt、/new 開新對話、GET /api/conversations/:id。
 // 同一個 process 內起 runtime server、假 Telegram 與假 OpenAI 相容端點（只綁 127.0.0.1）；不叫真 claude（用假的 CLI 腳本），
 // 不連真網路。假 CLI 與對話檔都放系統暫存目錄，結束時清掉；自己建的任務檔在 after 裡清掉。
@@ -102,11 +103,11 @@ function writeFakeClaude(name, scriptBody) {
   fs.writeFileSync(scriptPath, scriptBody);
   if (process.platform === 'win32') {
     const commandPath = path.join(BIN_DIR, `${name}.cmd`);
-    fs.writeFileSync(commandPath, `@echo off\r\n"${process.execPath}" "${scriptPath}" %*\r\n`);
+    fs.writeFileSync(commandPath, `@echo off\r\nif /i "%~1"=="--version" (\r\n  echo 2.1.354\r\n  exit /b 0\r\n)\r\n"${process.execPath}" "${scriptPath}" %*\r\n`);
     return commandPath;
   }
   const commandPath = path.join(BIN_DIR, name);
-  fs.writeFileSync(commandPath, `#!/bin/sh\nexec "${process.execPath}" "${scriptPath}" "$@"\n`);
+  fs.writeFileSync(commandPath, `#!/bin/sh\nif [ "$1" = "--version" ]; then\n  echo 2.1.354\n  exit 0\nfi\nexec "${process.execPath}" "${scriptPath}" "$@"\n`);
   fs.chmodSync(commandPath, 0o755);
   return commandPath;
 }

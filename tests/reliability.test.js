@@ -1,3 +1,4 @@
+require('./helpers/sandbox').enter();
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const http = require('node:http');
@@ -163,12 +164,12 @@ function writeFakeClaude(name, scriptBody) {
 
   if (process.platform === 'win32') {
     const commandPath = path.join(binDir, `${name}.cmd`);
-    fs.writeFileSync(commandPath, `@echo off\r\n"${process.execPath}" "${scriptPath}" %*\r\n`);
+    fs.writeFileSync(commandPath, `@echo off\r\nif /i "%~1"=="--version" (\r\n  echo 2.1.354\r\n  exit /b 0\r\n)\r\n"${process.execPath}" "${scriptPath}" %*\r\n`);
     return commandPath;
   }
 
   const commandPath = path.join(binDir, name);
-  fs.writeFileSync(commandPath, `#!/bin/sh\nexec "${process.execPath}" "${scriptPath}" "$@"\n`);
+  fs.writeFileSync(commandPath, `#!/bin/sh\nif [ "$1" = "--version" ]; then\n  echo 2.1.354\n  exit 0\nfi\nexec "${process.execPath}" "${scriptPath}" "$@"\n`);
   fs.chmodSync(commandPath, 0o755);
   return commandPath;
 }
@@ -370,6 +371,8 @@ test('real worker spawn is scoped to a per-task workspace and logs args/cwd', as
     assert.notEqual(capture.cwd, ROOT_DIR);
     assert.deepEqual(capture.argv, [
       '--print',
+      '--settings',
+      path.join(ROOT_DIR, '.aiwff', 'claude-boundary.json'),
       '--add-dir',
       path.join(DATA_DIR, 'artifacts'),
       '--setting-sources',
@@ -415,6 +418,8 @@ test('dangerous Claude bypass requires explicit double opt-in and emits a warnin
     assert.deepEqual(capture.argv, [
       '--dangerously-skip-permissions',
       '--print',
+      '--settings',
+      path.join(ROOT_DIR, '.aiwff', 'claude-boundary.json'),
       '--add-dir',
       path.join(DATA_DIR, 'artifacts'),
       '--setting-sources',
@@ -2059,7 +2064,15 @@ function makeGitScanRoot() {
   return { root, git };
 }
 
-test('ip redline guard: commit authors, ref names and the current identity are inside the scan scope', () => {
+const GIT_AUTHOR_TEST = 'ip redline guard: commit authors, ref names and the current identity are inside the scan scope';
+const GIT_SKIP_REASON = '這題一定要用 Git，但 PATH 裡沒有 git，所以只跳過這一題';
+const gitProbe = spawnSync('git', ['--version'], { encoding: 'utf8' });
+const gitMissing = Boolean(gitProbe.error) || gitProbe.status !== 0;
+if (gitMissing) {
+  process.stderr.write(`SKIP ${GIT_AUTHOR_TEST}: ${GIT_SKIP_REASON}\n`);
+}
+
+test(GIT_AUTHOR_TEST, gitMissing ? { skip: GIT_SKIP_REASON } : {}, () => {
   const { root, git } = makeGitScanRoot();
   try {
     // 正向對照：乾淨的 repo 要真的綠，而且 metadata 這一塊要有活的分母

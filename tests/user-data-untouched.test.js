@@ -1,3 +1,4 @@
+require('./helpers/sandbox').enter();
 // npm test 必須在自己的暫存複本裡跑，呼叫端 data/ 裡原本就有的檔不能少、也不能被改。
 // 隔離 runner 會設 AIWFF_ISOLATED_RUNNER=1，這支在那裡面跳過，避免套件再套一層完整測試。
 const assert = require('node:assert/strict');

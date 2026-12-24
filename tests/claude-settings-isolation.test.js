@@ -1,3 +1,4 @@
+require('./helpers/sandbox').enter();
 // 假的全域 Claude 設定夾放一個標記字串。從 Telegram 問設定時，
 // 回覆、紀錄檔、子程序環境都不得出現那個字串。不讀真的家目錄設定。
 const assert = require('node:assert/strict');
@@ -106,11 +107,11 @@ process.stdin.on('end', () => {
   );
   if (process.platform === 'win32') {
     const commandPath = path.join(binDir, 'fake-claude.cmd');
-    fs.writeFileSync(commandPath, `@echo off\r\n"${process.execPath}" "${scriptPath}" %*\r\n`);
+    fs.writeFileSync(commandPath, `@echo off\r\nif /i "%~1"=="--version" (\r\n  echo 2.1.354\r\n  exit /b 0\r\n)\r\n"${process.execPath}" "${scriptPath}" %*\r\n`);
     return commandPath;
   }
   const commandPath = path.join(binDir, 'fake-claude');
-  fs.writeFileSync(commandPath, `#!/bin/sh\nexec "${process.execPath}" "${scriptPath}" "$@"\n`);
+  fs.writeFileSync(commandPath, `#!/bin/sh\nif [ "$1" = "--version" ]; then\n  echo 2.1.354\n  exit 0\nfi\nexec "${process.execPath}" "${scriptPath}" "$@"\n`);
   fs.chmodSync(commandPath, 0o755);
   return commandPath;
 }

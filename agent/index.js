@@ -1,5 +1,6 @@
 const http = require('http');
 const https = require('https');
+const net = require('net');
 const fs = require('fs');
 const path = require('path');
 const { spawn, spawnSync } = require('child_process');
@@ -2088,7 +2089,85 @@ function shouldUseDangerousClaudeBypass() {
   return envFlag('CLAUDE_BYPASS_APPROVALS') && envFlag('AIWFF_ALLOW_DANGEROUS_CLAUDE_BYPASS');
 }
 
+const CLAUDE_BOUNDARY_MIN = [2, 1, 317];
+const CLAUDE_BOUNDARY_SETTINGS = path.join(ROOT_DIR, '.aiwff', 'claude-boundary.json');
+const claudeVersionCache = new Map();
+
+function parseClaudeVersion(text) {
+  const match = String(text || '').match(/(\d+)\.(\d+)\.(\d+)/);
+  if (!match) return null;
+  return [Number(match[1]), Number(match[2]), Number(match[3])];
+}
+
+function claudeVersionAllowsBoundary(version) {
+  if (!version) return false;
+  for (let index = 0; index < CLAUDE_BOUNDARY_MIN.length; index += 1) {
+    const got = version[index] || 0;
+    const need = CLAUDE_BOUNDARY_MIN[index];
+    if (got !== need) return got > need;
+  }
+  return true;
+}
+
+function ensureClaudeBoundarySettings() {
+  const body = `${JSON.stringify({ permissions: { blockWritesOutsideWorkingDirectories: true } }, null, 2)}\n`;
+  fs.mkdirSync(path.dirname(CLAUDE_BOUNDARY_SETTINGS), { recursive: true });
+  const current = fs.existsSync(CLAUDE_BOUNDARY_SETTINGS) ? fs.readFileSync(CLAUDE_BOUNDARY_SETTINGS, 'utf8') : '';
+  if (current !== body) {
+    fs.writeFileSync(CLAUDE_BOUNDARY_SETTINGS, body, { encoding: 'utf8', mode: 0o600 });
+  }
+  return CLAUDE_BOUNDARY_SETTINGS;
+}
+
+function readClaudeVersionText(cmd) {
+  const timeout = 20000;
+  if (process.platform === 'win32') {
+    const commandLine = [quoteWindowsCommand(cmd), quoteWindowsCommand('--version')].join(' ');
+    return spawnSync(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', commandLine], {
+      encoding: 'utf8',
+      timeout,
+      windowsHide: true,
+    });
+  }
+  return spawnSync(cmd, ['--version'], { encoding: 'utf8', timeout, windowsHide: true });
+}
+
+function inspectClaudeVersion(cmd) {
+  if (claudeVersionCache.has(cmd)) return claudeVersionCache.get(cmd);
+  let result;
+  try {
+    const ran = readClaudeVersionText(cmd);
+    const version = parseClaudeVersion(`${ran.stdout || ''}\n${ran.stderr || ''}`);
+    if (ran.error || ran.status !== 0 || !version) {
+      const code = ran.error ? (ran.error.code || ran.error.message) : ran.status;
+      result = {
+        ok: false,
+        version,
+        message: `不開啟真 worker：讀不到 claude --version（結束碼 ${code}）。需要 Claude Code 2.1.317 或更新，才擋得住工作資料夾以外的寫入。`,
+      };
+    } else if (!claudeVersionAllowsBoundary(version)) {
+      result = {
+        ok: false,
+        version,
+        message: `不開啟真 worker：Claude Code 版本是 ${version.join('.')}，需要 2.1.317 或更新，才擋得住工作資料夾以外的寫入。請先升級 Claude Code。`,
+      };
+    } else {
+      result = { ok: true, version, message: '' };
+    }
+  } catch (error) {
+    result = {
+      ok: false,
+      version: null,
+      message: `不開啟真 worker：讀不到 claude --version（${error && error.code ? error.code : 'error'}）。需要 Claude Code 2.1.317 或更新。`,
+    };
+  }
+  claudeVersionCache.set(cmd, result);
+  return result;
+}
+
 function appendClaudeBoundaryArgs(args) {
+  // 設定檔放在工作資料夾與 data/artifacts 外面，worker 的 Write/Edit 碰不到。
+  args.push('--settings', ensureClaudeBoundarySettings());
   args.push('--add-dir', ARTIFACTS_DIR, ...claudeSettings.sourceArgs());
 
   const allowedTools = String(process.env.AIWFF_CLAUDE_ALLOWED_TOOLS || '').trim();
@@ -2108,7 +2187,7 @@ function appendClaudeBoundaryArgs(args) {
 
 function spawnClaudeProcess(claudeCmd, args, optionsOverride = {}) {
   if (process.platform === 'win32') {
-    ensureWinKillTree();
+    void ensureWinKillTree();
   }
   const options = {
     cwd: optionsOverride.cwd || ROOT_DIR,
@@ -2131,7 +2210,12 @@ function spawnClaudeProcess(claudeCmd, args, optionsOverride = {}) {
   });
 }
 
-function spawnClaudeWorker(task, attempt = 1) {
+async function spawnClaudeWorker(task, attempt = 1) {
+  try {
+    if (process.platform === 'win32') await ensureWinKillTree();
+  } catch (error) {
+    logStderr('win-kill-tree warmup failed', error);
+  }
   ensureDirectories();
   const claudeCmd = process.env.CLAUDE_CMD || 'claude';
   const fullPrompt = buildClaudePrompt(task);
@@ -2157,9 +2241,20 @@ function spawnClaudeWorker(task, attempt = 1) {
     settleEnvFailure(runningTask, `worker command not found: ${claudeCmd}`, envFailureOf('missing_tool'), attempt);
     return;
   }
+  const versionGate = inspectClaudeVersion(claudeCmd);
+  if (!versionGate.ok) {
+    logStderr('claude version refused', versionGate.message);
+    settleEnvFailure(runningTask, versionGate.message, {
+      cause: 'claude_version',
+      retryable: false,
+      hint: versionGate.message,
+    }, attempt);
+    return;
+  }
   const phaseTracker = createWorkerPhaseTracker('spawn');
   appendProgressText(task.id, `Claude spawn args=${JSON.stringify(args)} cwd=${workerCwd}`);
   const child = spawnClaudeProcess(claudeCmd, args, { cwd: workerCwd });
+  rememberWinIdentity(child);
   trackWorker(task.id, child);
   let spawnError = null;
   let stderr = '';
@@ -2168,11 +2263,12 @@ function spawnClaudeWorker(task, attempt = 1) {
   const timer = setTimeout(() => {
     timedOut = true;
     // 先停整棵行程再記帳。慢的 taskkill 會讓下一個 1.2 秒步驟在空檔寫進 checkpoint。
-    killProcessTree(child);
-    const blockedTask = markTaskBlockedByTimeout(task.id, runningTask, phaseTracker);
-    if (blockedTask) {
-      onTaskSettled(blockedTask);
-    }
+    killProcessTree(child).then(() => {
+      const blockedTask = markTaskBlockedByTimeout(task.id, runningTask, phaseTracker);
+      if (blockedTask) {
+        onTaskSettled(blockedTask);
+      }
+    });
   }, timeoutMs);
 
   pipeStdoutProgress(task.id, child.stdout);
@@ -2355,7 +2451,8 @@ function isPidAlive(pid) {
 // 回傳上一棒還活著的 pid；沒有就回 null。
 function liveWorkerPid(taskId) {
   const child = liveWorkers.get(taskId);
-  if (child) {
+  // close 還沒送到時，已退出的行程不能再擋住續跑。
+  if (child && child.exitCode == null && child.signalCode == null && isPidAlive(child.pid)) {
     return child.pid;
   }
   let raw;
@@ -2373,10 +2470,14 @@ function liveWorkerPid(taskId) {
 
 // child.kill() 在 Windows 只殺最上層行程。cmd.exe 包住的 node 會繼續寫檔，
 // 而每次重新啟動 taskkill 或小程式常要一秒以上，2 秒逾時擋不住下一個 1.2 秒步驟。
-// 小程式在 worker 啟動前就常駐，逾時只送 pid，由它 TerminateProcess 整棵行程樹。
+// 小程式在 worker 啟動前就常駐。啟動當下綁住行程的建立時間，殺之前再核對；對不上就不殺。
 const WIN_KILL_SOURCE = path.join(ROOT_DIR, 'scripts', 'win-kill-tree.cs');
-let winKillFd = 0;
+let winKillSocket = null;
 let winKillFailed = false;
+let winKillReason = '';
+let winKillStart = null;
+let winKillServer = null;
+let pipeChain = Promise.resolve();
 
 function findCsc() {
   const windir = process.env.WINDIR || process.env.SystemRoot || 'C:\\Windows';
@@ -2393,24 +2494,63 @@ function findCsc() {
   }) || null;
 }
 
-function readPipeLine(fd) {
-  let text = '';
-  const buf = Buffer.alloc(128);
-  while (text.indexOf('\n') === -1 && text.length < 256) {
-    const n = fs.readSync(fd, buf, 0, buf.length, null);
-    if (n <= 0) break;
-    text += buf.slice(0, n).toString();
+// fs.read 在 Windows 命名管道上會卡住主執行緒，期限計時器也就不會響。
+// 改走 net.Socket 的 data 事件，主迴圈不用停下來等。
+function readPipeLine(socket, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    let text = '';
+    let settled = false;
+    const finish = (error, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      socket.off('data', onData);
+      socket.off('error', onError);
+      socket.off('end', onEnd);
+      if (error) reject(error);
+      else resolve(value);
+    };
+    const onData = (chunk) => {
+      text += chunk.toString('utf8');
+      if (text.includes('\n') || text.length >= 1024) finish(null, text);
+    };
+    const onError = (error) => finish(error);
+    const onEnd = () => finish(null, text);
+    const timer = setTimeout(() => finish(new Error('pipe read deadline')), timeoutMs);
+    socket.on('data', onData);
+    socket.on('error', onError);
+    socket.on('end', onEnd);
+  });
+}
+
+function writePipeLine(socket, line) {
+  return new Promise((resolve, reject) => {
+    socket.write(line, (error) => (error ? reject(error) : resolve()));
+  });
+}
+
+function dropWinKillPipe() {
+  const socket = winKillSocket;
+  winKillSocket = null;
+  winKillStart = null;
+  if (socket) {
+    try { socket.destroy(); } catch (_) {}
   }
-  return text;
+  if (winKillServer && winKillServer.exitCode == null) {
+    try { winKillServer.kill(); } catch (_) {}
+  }
+  winKillServer = null;
 }
 
 function ensureWinKillTree() {
-  if (process.platform !== 'win32') {
-    return 0;
-  }
-  if (winKillFd || winKillFailed) {
-    return winKillFd;
-  }
+  if (process.platform !== 'win32') return Promise.resolve(0);
+  if (winKillSocket) return Promise.resolve(winKillSocket);
+  if (winKillFailed) return Promise.resolve(0);
+  if (!winKillStart) winKillStart = openWinKillTree();
+  return winKillStart;
+}
+
+async function openWinKillTree() {
   try {
     const source = fs.readFileSync(WIN_KILL_SOURCE);
     const hash = crypto.createHash('sha256').update(source).digest('hex').slice(0, 16);
@@ -2420,6 +2560,8 @@ function ensureWinKillTree() {
       const csc = findCsc();
       if (!csc) {
         winKillFailed = true;
+        winKillReason = 'no-csc';
+        logStderr('win-kill-tree path=taskkill', 'reason=no-csc');
         return 0;
       }
       fs.mkdirSync(dir, { recursive: true });
@@ -2433,85 +2575,199 @@ function ensureWinKillTree() {
       if (compiled.status !== 0 || !fs.existsSync(exe)) {
         logStderr('win-kill-tree compile failed', `status=${compiled.status}`);
         winKillFailed = true;
+        winKillReason = 'compile';
         return 0;
       }
     }
-    const pipeName = `aiwff-win-kill-${process.pid}`;
-    const server = spawn(exe, ['serve', pipeName], { windowsHide: true, stdio: 'ignore' });
+    const pipeName = `aiwff-win-kill-${process.pid}-${Date.now()}`;
+    const server = spawn(exe, ['serve', pipeName], { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    winKillServer = server;
     // 測試行程沒有別的 handle 時，這個常駐小程式不該把 node 掛住。
     server.unref();
+    if (server.stdout) server.stdout.unref();
+    server.stderr.on('data', (chunk) => {
+      const text = chunk.toString().trim();
+      if (text) logStderr('win-kill-tree helper', text);
+    });
+    if (server.stderr) server.stderr.unref();
     const pipePath = `\\\\.\\pipe\\${pipeName}`;
     const deadline = Date.now() + 8000;
-    let fd = 0;
+    let socket = null;
     let lastError = null;
-    while (!fd && Date.now() < deadline && server.exitCode === null) {
+    while (!socket && Date.now() < deadline && server.exitCode === null) {
       try {
-        fd = fs.openSync(pipePath, 'r+');
+        socket = await new Promise((resolve, reject) => {
+          const client = net.connect(pipePath);
+          const timer = setTimeout(() => {
+            client.destroy();
+            reject(new Error('pipe connect deadline'));
+          }, 300);
+          client.once('connect', () => {
+            clearTimeout(timer);
+            resolve(client);
+          });
+          client.once('error', (error) => {
+            clearTimeout(timer);
+            client.destroy();
+            reject(error);
+          });
+        });
       } catch (error) {
         lastError = error;
-        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+        await new Promise((resolve) => setTimeout(resolve, 20));
       }
     }
-    if (!fd) {
+    if (!socket) {
       logStderr('win-kill-tree pipe failed', lastError || 'server exited');
       winKillFailed = true;
+      winKillReason = 'pipe';
       return 0;
     }
-    const ready = readPipeLine(fd);
+    let ready = '';
+    try {
+      ready = await readPipeLine(socket, 1000);
+    } catch (error) {
+      logStderr('win-kill-tree pipe not ready', error.message);
+      try { socket.destroy(); } catch (_) {}
+      winKillFailed = true;
+      winKillReason = 'pipe-deadline';
+      return 0;
+    }
     if (ready.indexOf('ready') !== 0) {
       logStderr('win-kill-tree pipe not ready', ready);
-      try { fs.closeSync(fd); } catch (_) {}
+      try { socket.destroy(); } catch (_) {}
       winKillFailed = true;
+      winKillReason = 'protocol';
       return 0;
     }
-    winKillFd = fd;
-    return fd;
+    winKillSocket = socket;
+    socket.unref();
+    winKillReason = '';
+    return socket;
   } catch (error) {
     logStderr('win-kill-tree unavailable', error);
     winKillFailed = true;
+    winKillReason = 'unavailable';
     return 0;
   }
 }
 
-process.on('exit', () => {
-  if (!winKillFd) return;
-  try { fs.closeSync(winKillFd); } catch (_) {}
-});
-
-function killProcessTree(child) {
-  if (!child || !child.pid) {
-    return;
-  }
-  if (process.platform === 'win32') {
-    const fd = ensureWinKillTree();
-    if (fd) {
-      try {
-        fs.writeSync(fd, `${child.pid}\n`);
-        const ack = readPipeLine(fd);
-        const count = Number((ack.match(/^ok (\d+)/) || [])[1]);
-        if (ack.indexOf('ok') === 0 && (count > 0 || !isPidAlive(child.pid))) {
-          return;
-        }
-      } catch (error) {
-        logStderr('win-kill-tree pipe kill failed', error);
-      }
-    }
-    const fallback = spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
-      windowsHide: true,
-      stdio: 'ignore',
-      timeout: 15000,
-    });
-    if (fallback.error) {
-      try { child.kill(); } catch (_) {}
-    }
-    return;
-  }
-  try { child.kill(); } catch (_) {}
+function withWinKillPipe(fn) {
+  const run = pipeChain.then(() => ensureWinKillTree()).then((fd) => fn(fd));
+  pipeChain = run.then(() => {}, () => {});
+  return run;
 }
 
-function spawnAgyWorker(task, attempt = 1) {
-  if (process.platform === 'win32') {
-    ensureWinKillTree();
+process.on('exit', () => {
+  if (!winKillSocket) return;
+  try { winKillSocket.destroy(); } catch (_) {}
+});
+
+function rememberWinIdentity(child) {
+  if (!child || process.platform !== 'win32') return;
+  child.aiwffIdentity = bindWinIdentity(child.pid);
+}
+
+function bindWinIdentity(pid) {
+  if (process.platform !== 'win32' || !pid) return Promise.resolve(null);
+  return withWinKillPipe(async (socket) => {
+    if (!socket) return null;
+    const pending = readPipeLine(socket, 1000);
+    await writePipeLine(socket, `bind ${pid}\n`);
+    const line = (await pending).trim();
+    const match = /^bound (\d+)$/.exec(line);
+    if (!match) {
+      logStderr('win-kill-tree identity unbound', `pid=${pid} reply=${line}`);
+      return null;
+    }
+    return match[1];
+  });
+}
+
+function taskkillFallback(child, reason) {
+  const record = `win-kill-tree path=taskkill reason=${reason}`;
+  logStderr('win-kill-tree path=taskkill', `reason=${reason}`);
+  return new Promise((resolve) => {
+    let killer;
+    try {
+      killer = spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
+    } catch (error) {
+      try { child.kill(); } catch (_) {}
+      resolve({ path: 'taskkill', record: `${record} spawn-failed` });
+      return;
+    }
+    const timer = setTimeout(() => {
+      try { killer.kill(); } catch (_) {}
+      try { child.kill(); } catch (_) {}
+      resolve({ path: 'taskkill', record: `${record} timeout` });
+    }, 15000);
+    const done = () => {
+      clearTimeout(timer);
+      resolve({ path: 'taskkill', record });
+    };
+    killer.on('error', () => {
+      try { child.kill(); } catch (_) {}
+      done();
+    });
+    killer.on('close', done);
+  });
+}
+
+async function killProcessTree(child) {
+  if (!child || !child.pid) {
+    return { path: 'none', record: 'win-kill-tree path=none reason=no-pid' };
+  }
+  if (process.platform !== 'win32') {
+    try { child.kill(); } catch (_) {}
+    const record = `win-kill-tree path=signal pid=${child.pid}`;
+    logStderr('win-kill-tree path=signal', `pid=${child.pid}`);
+    return { path: 'signal', record };
+  }
+  const creation = child.aiwffIdentity ? await child.aiwffIdentity : await bindWinIdentity(child.pid);
+  if (!creation) {
+    if (!isPidAlive(child.pid)) {
+      const record = 'win-kill-tree path=none reason=already-exited';
+      logStderr('win-kill-tree path=none', 'reason=already-exited');
+      return { path: 'none', record };
+    }
+    return taskkillFallback(child, winKillReason === 'no-csc' ? 'no-csc' : (winKillReason || 'unbound'));
+  }
+  return withWinKillPipe(async (socket) => {
+    if (!socket) return taskkillFallback(child, winKillReason === 'no-csc' ? 'no-csc' : (winKillReason || 'no-helper'));
+    const pending = readPipeLine(socket, 1000);
+    try {
+      await writePipeLine(socket, `kill ${child.pid} ${creation}\n`);
+    } catch (error) {
+      logStderr('win-kill-tree pipe kill failed', error.message);
+      dropWinKillPipe();
+      return taskkillFallback(child, 'pipe-deadline');
+    }
+    let line = '';
+    try {
+      line = (await pending).trim();
+    } catch (error) {
+      logStderr('win-kill-tree pipe kill failed', error.message);
+      dropWinKillPipe();
+      return taskkillFallback(child, 'pipe-deadline');
+    }
+    const record = `win-kill-tree path=helper ${line}`;
+    logStderr('win-kill-tree path=helper', line);
+    if (/reason=creation/.test(line)) {
+      return { path: 'helper', record };
+    }
+    const killed = Number((line.match(/^ok (\d+)/) || [])[1]);
+    if (line.indexOf('ok') === 0 && (killed > 0 || !isPidAlive(child.pid))) {
+      return { path: 'helper', record };
+    }
+    return taskkillFallback(child, 'helper-missed');
+  });
+}
+
+async function spawnAgyWorker(task, attempt = 1) {
+  try {
+    if (process.platform === 'win32') await ensureWinKillTree();
+  } catch (error) {
+    logStderr('win-kill-tree warmup failed', error);
   }
   ensureDirectories();
   const agyCmd = process.env.AGY_CMD || 'agy';
@@ -2540,6 +2796,7 @@ function spawnAgyWorker(task, attempt = 1) {
     windowsHide: true,
     env: buildWorkerEnv(),
   });
+  rememberWinIdentity(child);
   trackWorker(task.id, child);
 
   let spawnError = null;
@@ -2548,11 +2805,12 @@ function spawnAgyWorker(task, attempt = 1) {
   let timedOut = false;
   const timer = setTimeout(() => {
     timedOut = true;
-    killProcessTree(child);
-    const blockedTask = markTaskBlockedByTimeout(task.id, runningTask, phaseTracker);
-    if (blockedTask) {
-      onTaskSettled(blockedTask);
-    }
+    killProcessTree(child).then(() => {
+      const blockedTask = markTaskBlockedByTimeout(task.id, runningTask, phaseTracker);
+      if (blockedTask) {
+        onTaskSettled(blockedTask);
+      }
+    });
   }, timeoutMs);
 
   pipeStdoutProgress(task.id, child.stdout);
@@ -3232,6 +3490,7 @@ function runClaudeChat(text, history = [], bot) {
     let child;
     try {
       child = spawnClaudeProcess(claudeCmd, buildClaudeChatArgsForBot(bot), { cwd });
+      rememberWinIdentity(child);
     } catch (error) {
       removeOwnedTempDir(cwd, 'aiwff-chat-');
       reject(error);
@@ -3240,6 +3499,7 @@ function runClaudeChat(text, history = [], bot) {
     let stdout = '';
     let stderr = '';
     let settled = false;
+    let timedOut = false;
     const finish = (error, value) => {
       if (settled) {
         return;
@@ -3255,8 +3515,10 @@ function runClaudeChat(text, history = [], bot) {
       }
     };
     const timer = setTimeout(() => {
-      killProcessTree(child);
-      finish(Object.assign(new Error(`chat reply timed out after ${CHAT_TIMEOUT_MS / 1000}s`), { code: 'chat_timeout' }));
+      // 殺掉之後 close 會先送來結束碼 1。先記住這是逾時，close 才不會把 chat_timeout 蓋掉。
+      timedOut = true;
+      const timeoutError = Object.assign(new Error(`chat reply timed out after ${CHAT_TIMEOUT_MS / 1000}s`), { code: 'chat_timeout' });
+      killProcessTree(child).then(() => finish(timeoutError), () => finish(timeoutError));
     }, CHAT_TIMEOUT_MS);
 
     child.stdout.setEncoding('utf8');
@@ -3273,6 +3535,9 @@ function runClaudeChat(text, history = [], bot) {
     child.stdin.on('error', () => {});
     child.stdin.end(prompt);
     child.on('close', (code, signal) => {
+      if (timedOut) {
+        return;
+      }
       if (code !== 0) {
         const exitReason = code === null ? `signal ${signal || 'unknown'}` : `code ${code}`;
         const tail = stderr.trim().slice(-500) || stdout.trim().slice(-500);
@@ -4698,6 +4963,13 @@ module.exports = {
   buildAgyArgs,
   writeAgyPromptFile,
   killProcessTree,
+  bindWinIdentity,
+  readPipeLine,
+  parseClaudeVersion,
+  claudeVersionAllowsBoundary,
+  ensureClaudeBoundarySettings,
+  appendClaudeBoundaryArgs,
+  CLAUDE_BOUNDARY_SETTINGS,
   createRuntimeServer,
   // 聊天模式：模式讀法與 Claude 聊天參數開出入口，才驗得到「無工具、不吃 bypass」。
   runtimeChatMode,

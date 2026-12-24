@@ -1,3 +1,4 @@
+require('./helpers/sandbox').enter();
 const assert = require('node:assert/strict');
 const net = require('node:net');
 const path = require('node:path');
@@ -73,6 +74,8 @@ test('second runtime that fails to bind does not sweep the first instance\'s run
   // 種的假任務與 runtime 寫的檔都落在暫存資料夾，不碰 repo 自己的 data/。
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'aiwff-port-sweep-'));
   fs.cpSync(path.join(ROOT_DIR, 'agent'), path.join(tmpRoot, 'agent'), { recursive: true });
+  fs.mkdirSync(path.join(tmpRoot, 'scripts'), { recursive: true });
+  fs.copyFileSync(path.join(ROOT_DIR, 'scripts', 'owned-temp.js'), path.join(tmpRoot, 'scripts', 'owned-temp.js'));
   const tasksDir = path.join(tmpRoot, 'data', 'tasks');
   const taskId = '00000000-0000-4000-8000-0000000000b1';
   const taskFile = path.join(tasksDir, `${taskId}.json`);
@@ -89,11 +92,13 @@ test('second runtime that fails to bind does not sweep the first instance\'s run
   try {
     const result = await startRuntime(port, tmpRoot);
     assert.equal(result.code, 1);
+    assert.match(result.stderr, /EADDRINUSE/);
     // 綁不上 port 代表另一個實例還活著；它正在跑的任務不能被標成中斷。
     assert.equal(JSON.parse(fs.readFileSync(taskFile, 'utf8')).status, 'running');
     assert.doesNotMatch(result.stderr, /startup-sweep/);
   } finally {
     await close(holder);
-    fs.rmSync(tmpRoot, { recursive: true, force: true });
+    const { removeOwnedTempDir } = require('../scripts/owned-temp');
+    removeOwnedTempDir(tmpRoot, 'aiwff-port-sweep-');
   }
 });
