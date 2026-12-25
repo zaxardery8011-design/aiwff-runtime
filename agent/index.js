@@ -183,9 +183,41 @@ function isSafeTaskId(taskId) {
   return /^[A-Za-z0-9._-]+$/.test(taskId);
 }
 
+function pauseBriefly(ms) {
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  } catch (_) {
+    const end = Date.now() + ms;
+    while (Date.now() < end) {
+      // Atomics 不可用時才空轉；只發生在失敗後的短暫重試。
+    }
+  }
+}
+
+function isTransientJsonRead(error) {
+  if (!error) return false;
+  if (error.name === 'SyntaxError') return true;
+  const code = error.code;
+  return code === 'EBUSY' || code === 'EPERM' || code === 'EACCES' || code === 'ENOENT'
+    || code === 'UNKNOWN' || code === 'EAGAIN' || code === 'EBADF';
+}
+
 function readJsonFile(filePath) {
   // 記事本 / PowerShell 5.1 存的 UTF-8 常帶 BOM，JSON.parse 不吃開頭的 U+FEFF。
-  return JSON.parse(fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, ''));
+  // 換檔或直寫進行中會讀到半截。短暫重試；仍壞就丟原本的錯誤，不改成 {} 或空字串。
+  const attempts = 8;
+  let lastError = null;
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    try {
+      const raw = fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '');
+      return JSON.parse(raw);
+    } catch (error) {
+      lastError = error;
+      if (attempt === attempts - 1 || !isTransientJsonRead(error)) throw error;
+      pauseBriefly(40);
+    }
+  }
+  throw lastError;
 }
 
 // signalIfMissing：記憶檔（facts.md / preferences.md）不在時 worker 照跑，但要留一筆
@@ -213,15 +245,25 @@ function memoryFilesStatus(memoryDir = MEMORY_DIR) {
 // 直寫目標檔的話，程序在寫到一半被砍（worker timeout kill、當機、Windows 關機）
 // 會留下截斷的 JSON，下一次 readJsonFile 直接 parse 失敗，該 task 狀態就此救不回。
 // 改成 同目錄 temp → rename 原子換檔：rename 之前目標檔一直是上一份完整內容。
-// rename 在目標被別的程序開著時（Windows 常見）可能 EPERM/EBUSY，這時退回直寫，
-// 最差也只是回到原本的行為，不會比修之前差。
+// rename 在目標被別的程序開著時（Windows 常見）可能 EPERM/EBUSY。先短暫重試，
+// 仍失敗才退回直寫。最差也只是回到原本的行為，不會比修之前差。
 // 字串值裡的孤立代理字元先換成 U+FFFD（原因見 conversation-store.toWellFormedText），存檔讀回仍是嚴格合法的 JSON。
 function writeJsonFile(filePath, value) {
   const text = `${JSON.stringify(value, (_key, v) => conversationStore.toWellFormedText(v), 2)}\n`;
   const tmpPath = `${filePath}.tmp-${process.pid}`;
   try {
     fs.writeFileSync(tmpPath, text);
-    fs.renameSync(tmpPath, filePath);
+    let lastError = null;
+    for (let attempt = 0; attempt < 6; attempt += 1) {
+      try {
+        fs.renameSync(tmpPath, filePath);
+        return;
+      } catch (error) {
+        lastError = error;
+        if (attempt < 5) pauseBriefly(20);
+      }
+    }
+    throw lastError;
   } catch (error) {
     try {
       fs.unlinkSync(tmpPath);
@@ -1508,7 +1550,7 @@ function classifyTimeout(phase, idleSec, timeoutSec) {
   return idleSec >= threshold ? 'stalled' : 'slow';
 }
 
-function markTaskBlockedByTimeout(taskId, fallbackTask, phaseTracker) {
+function markTaskBlockedByTimeout(taskId, fallbackTask, phaseTracker, stopNote) {
   // 這裡是「worker 被砍」那條路：從 setTimeout 進來，一拋就沒人接，
   // 連 blocked_reason=timeout 這張收據都不會產生。讀不動就退回 fallbackTask。
   const currentTask = readTaskSafely(taskId, 'worker timeout kill') || fallbackTask;
@@ -1525,7 +1567,8 @@ function markTaskBlockedByTimeout(taskId, fallbackTask, phaseTracker) {
   const idleDetail = kind === 'unknown' ? '' : `, idle ${idleSec}s`;
   const timeline = formatPhaseSpans(phaseSpans);
   const timelineDetail = timeline ? `, timeline ${timeline}` : '';
-  const timeoutText = `Worker timed out after ${timeoutSec} seconds (kind=${kind}, phase=${phase}${stuckDetail}${idleDetail}${timelineDetail})`;
+  const stopDetail = stopNote ? `; ${stopNote}` : '';
+  const timeoutText = `Worker timed out after ${timeoutSec} seconds (kind=${kind}, phase=${phase}${stuckDetail}${idleDetail}${timelineDetail})${stopDetail}`;
   appendProgressText(taskId, timeoutText);
   // blocked_reason 維持 'timeout'（收件匣摘要與既有契約照舊），phase / kind 走新欄位另外具名。
   // stuck 秒數量不到時整個欄位不寫：task.schema.json 的 integer 欄位不收 null，
@@ -2263,11 +2306,9 @@ async function spawnClaudeWorker(task, attempt = 1) {
   const timer = setTimeout(() => {
     timedOut = true;
     // 先停整棵行程再記帳。慢的 taskkill 會讓下一個 1.2 秒步驟在空檔寫進 checkpoint。
-    killProcessTree(child).then(() => {
-      const blockedTask = markTaskBlockedByTimeout(task.id, runningTask, phaseTracker);
-      if (blockedTask) {
-        onTaskSettled(blockedTask);
-      }
+    // 身分綁定逾時會丟錯；這裡接住，帳照樣記逾時，停不掉就寫明，狀態離開 running。
+    settleWorkerTimeout(child, task.id, runningTask, phaseTracker).catch((error) => {
+      logStderr('timeout settle failed', error);
     });
   }, timeoutMs);
 
@@ -2516,7 +2557,12 @@ function readPipeLine(socket, timeoutMs) {
     };
     const onError = (error) => finish(error);
     const onEnd = () => finish(null, text);
-    const timer = setTimeout(() => finish(new Error('pipe read deadline')), timeoutMs);
+    const timer = setTimeout(() => {
+      finish(new Error('pipe read deadline'));
+      // 晚到的那一行若留在這條 socket 上，下一個指令的 read 會把它當成自己的回覆。
+      socket.on('error', () => {});
+      try { socket.destroy(); } catch (_) {}
+    }, timeoutMs);
     socket.on('data', onData);
     socket.on('error', onError);
     socket.on('end', onEnd);
@@ -2673,14 +2719,25 @@ function bindWinIdentity(pid) {
   return withWinKillPipe(async (socket) => {
     if (!socket) return null;
     const pending = readPipeLine(socket, 1000);
-    await writePipeLine(socket, `bind ${pid}\n`);
-    const line = (await pending).trim();
-    const match = /^bound (\d+)$/.exec(line);
-    if (!match) {
-      logStderr('win-kill-tree identity unbound', `pid=${pid} reply=${line}`);
+    try {
+      await writePipeLine(socket, `bind ${pid}\n`);
+      const line = (await pending).trim();
+      const match = /^bound (\d+)$/.exec(line);
+      if (!match) {
+        logStderr('win-kill-tree identity unbound', `pid=${pid} reply=${line}`);
+        return null;
+      }
+      return match[1];
+    } catch (error) {
+      pending.catch(() => {});
+      logStderr('win-kill-tree identity unbound', `pid=${pid} ${error.message}`);
+      if (String(error && error.message || '').includes('deadline')) {
+        winKillReason = 'pipe-deadline';
+      }
+      // readPipeLine 逾時已關掉 socket。這裡再拆掉共用管道，下一個指令會重開，讀不到這次回覆。
+      dropWinKillPipe();
       return null;
     }
-    return match[1];
   });
 }
 
@@ -2723,14 +2780,27 @@ async function killProcessTree(child) {
     logStderr('win-kill-tree path=signal', `pid=${child.pid}`);
     return { path: 'signal', record };
   }
-  const creation = child.aiwffIdentity ? await child.aiwffIdentity : await bindWinIdentity(child.pid);
+  let creation = null;
+  let identityFault = null;
+  try {
+    creation = child.aiwffIdentity ? await child.aiwffIdentity : await bindWinIdentity(child.pid);
+  } catch (error) {
+    identityFault = error;
+    logStderr('win-kill-tree identity unbound', error && error.message ? error.message : error);
+    // 拒絕的那個 promise 若是綁定逾時，晚到的回覆還在舊管道上。拆掉，避免下一個指令讀走。
+    dropWinKillPipe();
+  }
   if (!creation) {
     if (!isPidAlive(child.pid)) {
       const record = 'win-kill-tree path=none reason=already-exited';
       logStderr('win-kill-tree path=none', 'reason=already-exited');
       return { path: 'none', record };
     }
-    return taskkillFallback(child, winKillReason === 'no-csc' ? 'no-csc' : (winKillReason || 'unbound'));
+    let reason = winKillReason === 'no-csc' ? 'no-csc' : (winKillReason || 'unbound');
+    if (identityFault && String(identityFault.message || '').includes('deadline')) {
+      reason = 'pipe-deadline';
+    }
+    return taskkillFallback(child, reason);
   }
   return withWinKillPipe(async (socket) => {
     if (!socket) return taskkillFallback(child, winKillReason === 'no-csc' ? 'no-csc' : (winKillReason || 'no-helper'));
@@ -2761,6 +2831,36 @@ async function killProcessTree(child) {
     }
     return taskkillFallback(child, 'helper-missed');
   });
+}
+
+function settleWorkerTimeout(child, taskId, runningTask, phaseTracker) {
+  const apply = (result, error) => {
+    const stillAlive = Boolean(child && child.pid && isPidAlive(child.pid));
+    let stopNote = '';
+    if (error) {
+      stopNote = `停不掉：逾時後停行程失敗（${error.message}）`;
+    } else if (stillAlive) {
+      const record = result && result.record ? ` ${result.record}` : '';
+      stopNote = `停不掉：逾時後行程還在 pid=${child.pid}${record}`;
+    }
+    if (stopNote) {
+      logStderr('timeout kill', stopNote);
+    }
+    const blockedTask = markTaskBlockedByTimeout(taskId, runningTask, phaseTracker, stopNote);
+    if (blockedTask) {
+      onTaskSettled(blockedTask);
+    }
+    return blockedTask;
+  };
+  return killProcessTree(child).then(
+    (result) => apply(result, null),
+    (error) => {
+      try {
+        if (child && typeof child.kill === 'function') child.kill();
+      } catch (_) {}
+      return apply(null, error);
+    },
+  );
 }
 
 async function spawnAgyWorker(task, attempt = 1) {
@@ -2805,11 +2905,8 @@ async function spawnAgyWorker(task, attempt = 1) {
   let timedOut = false;
   const timer = setTimeout(() => {
     timedOut = true;
-    killProcessTree(child).then(() => {
-      const blockedTask = markTaskBlockedByTimeout(task.id, runningTask, phaseTracker);
-      if (blockedTask) {
-        onTaskSettled(blockedTask);
-      }
+    settleWorkerTimeout(child, task.id, runningTask, phaseTracker).catch((error) => {
+      logStderr('timeout settle failed', error);
     });
   }, timeoutMs);
 
@@ -4919,6 +5016,8 @@ module.exports = {
   loadDotEnv,
   buildWorkerEnv,
   safeWriteJsonFile,
+  readJsonFile,
+  writeJsonFile,
   // 存檔當下驗 schema 這一包：violation 是純函式（好驗具名 cause），
   // safeWriteTaskFile 是實際的落檔口（好驗「拒絕時目標檔不被動到」）。
   taskSchemaViolation,
@@ -4964,6 +5063,7 @@ module.exports = {
   writeAgyPromptFile,
   killProcessTree,
   bindWinIdentity,
+  settleWorkerTimeout,
   readPipeLine,
   parseClaudeVersion,
   claudeVersionAllowsBoundary,

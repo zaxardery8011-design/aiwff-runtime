@@ -55,9 +55,16 @@ function readJsonFile(filePath) {
 // caller is allowed to treat the state as settled.
 function writeJsonFile(filePath, value) {
   const payload = `${JSON.stringify(value, null, 2)}\n`;
+  const tmpPath = `${filePath}.tmp-${process.pid}`;
   try {
-    fs.writeFileSync(filePath, payload);
+    fs.writeFileSync(tmpPath, payload);
+    fs.renameSync(tmpPath, filePath);
   } catch (error) {
+    try {
+      fs.unlinkSync(tmpPath);
+    } catch (_) {
+      // temp 沒建成或已被搬走，忽略
+    }
     const rejection = new Error(
       `write_rejected: ${filePath} (${error.code || error.name}): ${error.message}`,
     );

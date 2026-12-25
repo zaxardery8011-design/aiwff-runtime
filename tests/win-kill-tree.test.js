@@ -170,3 +170,135 @@ server.listen(process.env.AIWFF_PIPE, () => { process.stdout.write('up\\n'); });
     if (serverProc && serverProc.pid) killPid(serverProc.pid);
   }
 });
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function writeRunningTask(agent, id) {
+  const now = new Date().toISOString();
+  const task = {
+    id,
+    title: 'identity timeout',
+    instruction: 'stop the worker',
+    status: 'running',
+    created_at: now,
+    updated_at: now,
+  };
+  fs.mkdirSync(path.join(ROOT, 'data', 'tasks'), { recursive: true });
+  fs.writeFileSync(path.join(ROOT, 'data', 'tasks', `${id}.json`), `${JSON.stringify(task)}\n`);
+  return task;
+}
+
+function removeTaskFiles(id) {
+  fs.rmSync(path.join(ROOT, 'data', 'tasks', `${id}.json`), { force: true });
+  fs.rmSync(path.join(ROOT, 'data', 'tasks', `${id}.progress.jsonl`), { force: true });
+  fs.rmSync(path.join(ROOT, 'data', 'inbox', `${id}.blocked.json`), { force: true });
+}
+
+// 主腦 probe_identity_reject.js：綁定身分的 promise 以 pipe read deadline 拒絕時，
+// 行程要停、呼叫端要接得住，任務狀態要離開 running。
+test('identity bind timeout still stops the process and the task leaves running', { timeout: 30000, skip: process.platform === 'win32' ? false : WIN_REASON }, async () => {
+  const agent = require(path.join(ROOT, 'agent', 'index.js'));
+  const id = 'timeout-identity-r4a';
+  const sleeper = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000);'], { stdio: 'ignore' });
+  const rejectedIdentity = Promise.reject(new Error('pipe read deadline'));
+  rejectedIdentity.catch(() => {});
+  sleeper.aiwffIdentity = rejectedIdentity;
+  const task = writeRunningTask(agent, id);
+  try {
+    let rejected = null;
+    const killed = await agent.killProcessTree(sleeper).catch((error) => {
+      rejected = error.message;
+      return null;
+    });
+    assert.equal(rejected, null, `killProcessTree rejected: ${rejected}`);
+    assert.match(killed.record, /taskkill/);
+    assert.match(killed.record, /pipe-deadline/);
+    const deadline = Date.now() + 3000;
+    while (alive(sleeper.pid) && Date.now() < deadline) {
+      await sleep(50);
+    }
+    assert.equal(alive(sleeper.pid), false, '綁定逾時後行程還活著');
+    const settled = await agent.settleWorkerTimeout(sleeper, id, task, null);
+    const saved = JSON.parse(fs.readFileSync(path.join(ROOT, 'data', 'tasks', `${id}.json`), 'utf8'));
+    assert.equal(saved.status, 'blocked');
+    assert.notEqual(saved.status, 'running');
+    assert.match(saved.last_error, /^Worker timed out after /);
+    assert.equal(String(saved.last_error).includes('停不掉'), false);
+    assert.equal(settled && settled.status, 'blocked');
+  } finally {
+    killPid(sleeper.pid);
+    removeTaskFiles(id);
+  }
+});
+
+// 殺不掉時帳上要寫明，畫面用的 status 不能留在 running。
+test('a worker that is still alive after the timeout kill is marked blocked and says so', { timeout: 60000, skip: process.platform === 'win32' ? false : WIN_REASON }, async () => {
+  const agent = require(path.join(ROOT, 'agent', 'index.js'));
+  const id = 'timeout-identity-r4b';
+  const sleeper = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000);'], { stdio: 'ignore' });
+  sleeper.aiwffIdentity = Promise.resolve('1');
+  const task = writeRunningTask(agent, id);
+  try {
+    const settled = await agent.settleWorkerTimeout(sleeper, id, task, null);
+    await sleep(200);
+    assert.equal(alive(sleeper.pid), true, '建立時間不符的行程不該被殺掉');
+    const saved = JSON.parse(fs.readFileSync(path.join(ROOT, 'data', 'tasks', `${id}.json`), 'utf8'));
+    assert.equal(saved.status, 'blocked');
+    assert.notEqual(saved.status, 'running');
+    assert.match(saved.last_error, /停不掉/);
+    assert.match(saved.last_error, /還在/);
+    assert.match(saved.last_error, new RegExp(`pid=${sleeper.pid}`));
+    const progress = fs.readFileSync(path.join(ROOT, 'data', 'tasks', `${id}.progress.jsonl`), 'utf8');
+    assert.match(progress, /停不掉/);
+    assert.equal(settled && settled.status, 'blocked');
+  } finally {
+    killPid(sleeper.pid);
+    removeTaskFiles(id);
+  }
+});
+
+// 讀取逾時後，晚到的那一行不能被同一條連線的下一次讀取拿走。
+test('a late pipe reply is not returned by the next read', async () => {
+  const agent = require(path.join(ROOT, 'agent', 'index.js'));
+  const server = net.createServer((socket) => {
+    socket.on('error', () => {});
+    setTimeout(() => {
+      try { socket.write('LATE\n'); } catch (_) {}
+    }, 400);
+  });
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => resolve());
+  });
+  const { port } = server.address();
+  const socket = await new Promise((resolve, reject) => {
+    const client = net.connect(port, '127.0.0.1');
+    const timer = setTimeout(() => {
+      client.destroy();
+      reject(new Error('connect timeout'));
+    }, 2000);
+    client.once('connect', () => {
+      clearTimeout(timer);
+      resolve(client);
+    });
+    client.once('error', (error) => {
+      clearTimeout(timer);
+      reject(error);
+    });
+  });
+  try {
+    await assert.rejects(() => agent.readPipeLine(socket, 150), /pipe read deadline/);
+    let got = '';
+    try {
+      got = String(await agent.readPipeLine(socket, 800));
+    } catch (error) {
+      got = `ERR ${error.message}`;
+    }
+    assert.equal(got.includes('LATE'), false, `下一讀讀到晚到的回覆: ${got}`);
+  } finally {
+    try { socket.destroy(); } catch (_) {}
+    await new Promise((resolve) => server.close(() => resolve()));
+  }
+});
