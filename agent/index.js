@@ -202,10 +202,11 @@ function isTransientJsonRead(error) {
     || code === 'UNKNOWN' || code === 'EAGAIN' || code === 'EBADF';
 }
 
-function readJsonFile(filePath) {
+function readJsonFile(filePath, options) {
   // 記事本 / PowerShell 5.1 存的 UTF-8 常帶 BOM，JSON.parse 不吃開頭的 U+FEFF。
   // 換檔或直寫進行中會讀到半截。短暫重試；仍壞就丟原本的錯誤，不改成 {} 或空字串。
-  const attempts = 8;
+  // 清單一檔只讀一次：永久壞檔若沿用 8 次，整份清單會被每檔拖住。
+  const attempts = options && Number.isInteger(options.attempts) ? options.attempts : 8;
   let lastError = null;
   for (let attempt = 0; attempt < attempts; attempt += 1) {
     try {
@@ -436,7 +437,7 @@ function listTasks() {
     .map((name) => {
       let row;
       try {
-        row = readJsonFile(path.join(TASKS_DIR, name));
+        row = readJsonFile(path.join(TASKS_DIR, name), { attempts: 1 });
       } catch (error) {
         return unreadableTaskRow(name, error.message);
       }
@@ -759,7 +760,7 @@ function collectInboxEvents() {
     .filter((name) => name.endsWith('.json'))
     .map((name) => {
       try {
-        const event = readJsonFile(path.join(INBOX_DIR, name));
+        const event = readJsonFile(path.join(INBOX_DIR, name), { attempts: 1 });
         return { ...event, file: name };
       } catch (error) {
         return {

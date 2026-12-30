@@ -125,3 +125,91 @@ test('mock worker writes a task file by rename, not by overwriting it in place',
   assert.match(fn, /renameSync/);
   assert.equal(fn.includes('writeFileSync(filePath'), false);
 });
+
+function countBadReads(fn) {
+  let reads = 0;
+  let waits = 0;
+  let tracking = false;
+  const originalRead = fs.readFileSync;
+  const originalWait = Atomics.wait;
+  fs.readFileSync = function patchedRead(filePath, ...readRest) {
+    const name = path.basename(String(filePath));
+    tracking = name.startsWith('list-bad-') || name.startsWith('inbox-bad-');
+    if (tracking) reads += 1;
+    return originalRead.call(fs, filePath, ...readRest);
+  };
+  Atomics.wait = function patchedWait(...waitRest) {
+    if (tracking) waits += 1;
+    return originalWait.apply(Atomics, waitRest);
+  };
+  try {
+    const value = fn();
+    return { reads, waits, value };
+  } finally {
+    fs.readFileSync = originalRead;
+    Atomics.wait = originalWait;
+  }
+}
+
+// 永久壞檔在清單上只讀一次。等待次數用 Atomics.wait，不靠碼表。
+// 單一檔的 readJsonFile 仍重試 8 次（7 次等待）。
+test('listTasks reads five permanently bad files once each and still shows every row', () => {
+  fs.mkdirSync(TASKS_DIR, { recursive: true });
+  const ids = [];
+  const files = [];
+  for (let index = 0; index < 5; index += 1) {
+    const id = `list-bad-${index}`;
+    const file = path.join(TASKS_DIR, `${id}.json`);
+    fs.writeFileSync(file, '{"id":');
+    ids.push(id);
+    files.push(file);
+  }
+  try {
+    const listed = countBadReads(() => agentModule.listTasks());
+    const rows = listed.value.filter((row) => ids.includes(row.id));
+    assert.equal(rows.length, 5);
+    for (const row of rows) {
+      assert.equal(row.title, '任務檔無法讀取');
+      assert.equal(row.status, 'failed');
+      assert.equal(row.instruction.length > 0, true);
+    }
+    assert.equal(listed.reads, 5);
+    assert.equal(listed.waits, 0);
+
+    const single = countBadReads(() => {
+      assert.throws(() => agentModule.readJsonFile(files[0]), (error) => {
+        assert.equal(error instanceof SyntaxError, true);
+        return true;
+      });
+    });
+    assert.equal(single.reads, 8);
+    assert.equal(single.waits, 7);
+  } finally {
+    for (const file of files) fs.rmSync(file, { force: true });
+  }
+});
+
+test('collectInboxEvents reads five permanently bad files once each and still lists every row', () => {
+  const inboxDir = path.join(ROOT_DIR, 'data', 'inbox');
+  fs.mkdirSync(inboxDir, { recursive: true });
+  const names = [];
+  for (let index = 0; index < 5; index += 1) {
+    const name = `inbox-bad-${index}.json`;
+    fs.writeFileSync(path.join(inboxDir, name), '{"id":');
+    names.push(name);
+  }
+  try {
+    const listed = countBadReads(() => agentModule.collectInboxEvents());
+    const rows = listed.value.filter((row) => names.includes(row.file));
+    assert.equal(rows.length, 5);
+    for (const row of rows) {
+      assert.equal(row.event, 'unreadable');
+      assert.equal(row.title, '收件匣事件無法讀取');
+      assert.equal(String(row.summary).length > 0, true);
+    }
+    assert.equal(listed.reads, 5);
+    assert.equal(listed.waits, 0);
+  } finally {
+    for (const name of names) fs.rmSync(path.join(inboxDir, name), { force: true });
+  }
+});
