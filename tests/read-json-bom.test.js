@@ -213,3 +213,100 @@ test('collectInboxEvents reads five permanently bad files once each and still li
     for (const name of names) fs.rmSync(path.join(inboxDir, name), { force: true });
   }
 });
+
+function taskFile(id, fields) {
+  const now = new Date().toISOString();
+  return JSON.stringify({
+    id,
+    title: 'retry',
+    instruction: 'read',
+    created_at: now,
+    updated_at: now,
+    ...fields,
+  });
+}
+
+function withOneBusyRead(fileName, fn) {
+  let left = 1;
+  const originalRead = fs.readFileSync;
+  fs.readFileSync = function patchedRead(filePath, ...readRest) {
+    if (left > 0 && path.basename(String(filePath)) === fileName) {
+      left -= 1;
+      const error = new Error('EBUSY: resource busy or locked');
+      error.code = 'EBUSY';
+      throw error;
+    }
+    return originalRead.call(fs, filePath, ...readRest);
+  };
+  try {
+    return fn();
+  } finally {
+    fs.readFileSync = originalRead;
+  }
+}
+
+// 啟動清掃讀失敗一次時，佔位列的 status 是 failed，running 不會被收成 blocked。
+test('startup sweep still blocks a running task after one EBUSY', () => {
+  const id = 'eb570001-0000-4000-8000-0000000000c3';
+  const file = path.join(TASKS_DIR, `${id}.json`);
+  const inboxFile = path.join(ROOT_DIR, 'data', 'inbox', `${id}.blocked.json`);
+  fs.mkdirSync(TASKS_DIR, { recursive: true });
+  fs.writeFileSync(file, taskFile(id, { status: 'running' }));
+  try {
+    const swept = withOneBusyRead(`${id}.json`, () => agentModule.sweepOrphanRunningTasks());
+    assert.deepEqual(swept, [id]);
+    const row = JSON.parse(fs.readFileSync(file, 'utf8'));
+    assert.equal(row.status, 'blocked');
+    assert.equal(row.blocked_reason, 'interrupted');
+  } finally {
+    fs.rmSync(file, { force: true });
+    fs.rmSync(inboxFile, { force: true });
+  }
+});
+
+// 找待答任務讀失敗一次時，/answer 會當成沒有等待中的任務。
+test('listQuestionTasks still finds a waiting task after one EBUSY', () => {
+  const id = 'eb570002-0000-4000-8000-0000000000c4';
+  const file = path.join(TASKS_DIR, `${id}.json`);
+  fs.mkdirSync(TASKS_DIR, { recursive: true });
+  fs.writeFileSync(file, taskFile(id, {
+    status: 'blocked',
+    blocked_reason: 'question',
+    question: '要用哪個資料夾？',
+  }));
+  try {
+    const found = withOneBusyRead(`${id}.json`, () => agentModule.listQuestionTasks((task) => task.id === id));
+    assert.equal(found.length, 1);
+    assert.equal(found[0].id, id);
+    assert.equal(found[0].question, '要用哪個資料夾？');
+  } finally {
+    fs.rmSync(file, { force: true });
+  }
+});
+
+// 永久壞檔在啟動清掃仍重試到單檔上限，但不改寫、不刪除，也不讓清掃拋出去。
+test('startup sweep retries one permanently bad file to the limit and does not rewrite it', () => {
+  const runningId = 'eb570003-0000-4000-8000-0000000000c5';
+  const runningFile = path.join(TASKS_DIR, `${runningId}.json`);
+  const badFile = path.join(TASKS_DIR, 'list-bad-sweep.json');
+  const inboxFile = path.join(ROOT_DIR, 'data', 'inbox', `${runningId}.blocked.json`);
+  fs.mkdirSync(TASKS_DIR, { recursive: true });
+  fs.writeFileSync(runningFile, taskFile(runningId, { status: 'running' }));
+  fs.writeFileSync(badFile, '{"id":');
+  const before = fs.readFileSync(badFile);
+  try {
+    const swept = countBadReads(() => agentModule.sweepOrphanRunningTasks());
+    assert.deepEqual(swept.value, [runningId]);
+    assert.equal(swept.reads, 8);
+    assert.equal(swept.waits, 7);
+    assert.equal(fs.existsSync(badFile), true);
+    assert.equal(fs.readFileSync(badFile).equals(before), true);
+    const running = JSON.parse(fs.readFileSync(runningFile, 'utf8'));
+    assert.equal(running.status, 'blocked');
+    assert.equal(running.blocked_reason, 'interrupted');
+  } finally {
+    fs.rmSync(runningFile, { force: true });
+    fs.rmSync(badFile, { force: true });
+    fs.rmSync(inboxFile, { force: true });
+  }
+});

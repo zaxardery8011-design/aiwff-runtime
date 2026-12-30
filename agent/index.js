@@ -407,6 +407,8 @@ function readTaskSafely(taskId, context) {
 // row（null／陣列／字串——舊版格式、或別的工具塞進來的檔）。這種 row 會一路流到
 // 下面的 sort，String(b.created_at) 對 null 直接 TypeError，一筆未知型別就讓
 // GET /api/tasks 與 webui 首頁整條凍結。改成跳該筆、留一個同形的佔位 row。
+// 畫面、事件、health 預設一檔只讀一次。啟動清掃與找待答任務傳 8 次：讀失敗一次
+// 會漏收 running，或把正在等回答的任務看成不存在。重試仍失敗就留佔位 row，不外拋。
 function isTaskRow(value) {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 }
@@ -429,15 +431,16 @@ function unreadableTaskRow(name, reason) {
   };
 }
 
-function listTasks() {
+function listTasks(options) {
   ensureDirectories();
+  const attempts = options && Number.isInteger(options.attempts) ? options.attempts : 1;
   return fs
     .readdirSync(TASKS_DIR)
     .filter((name) => name.endsWith('.json') && !name.endsWith('.progress.json'))
     .map((name) => {
       let row;
       try {
-        row = readJsonFile(path.join(TASKS_DIR, name), { attempts: 1 });
+        row = readJsonFile(path.join(TASKS_DIR, name), { attempts });
       } catch (error) {
         return unreadableTaskRow(name, error.message);
       }
@@ -3367,8 +3370,9 @@ function recordTaskAnswerInConversation(task, answer) {
 }
 
 // 等使用者回答的任務（blocked、blocked_reason=question），新的在前；filter 決定範圍（哪個 chat、哪段對話）。
+// 讀取被佔用一次就會整筆消失，/answer 會回沒有等待中的任務。這裡沿用單檔 8 次，不跟畫面清單。
 function listQuestionTasks(filter = () => true) {
-  return listTasks().filter((task) => isQuestionTask(task) && isUuidTaskId(task.id) && filter(task));
+  return listTasks({ attempts: 8 }).filter((task) => isQuestionTask(task) && isUuidTaskId(task.id) && filter(task));
 }
 
 // /answer <答案>（或 /answer <任務 id 前 8 碼> <答案>）：只有一個在等時直接用；兩個以上要指定 id 前綴，
@@ -4926,7 +4930,9 @@ function createRuntimeServer() {
 // 不收的話它會永遠掛在 running，帳上看起來像還有人在做。
 function sweepOrphanRunningTasks() {
   const swept = [];
-  for (const task of listTasks()) {
+  // 讀取被佔用一次時，佔位列的 status 是 failed，running 不會被收成 blocked，要等下次重啟。
+  // 重試到上限仍讀不動就跳過該筆：不改寫、不刪那個檔，例外留在 listTasks 裡面，這裡不外拋。
+  for (const task of listTasks({ attempts: 8 })) {
     if (task.status !== 'running' || !isSafeTaskId(task.id)) {
       continue;
     }
@@ -5026,6 +5032,9 @@ module.exports = {
   readTaskSafely,
   appendProgressText,
   listTasks,
+  // 啟動清掃與待答清單在讀取被佔用一次時仍要做對。開出入口才驗得到；daemon 直接執行不經過這裡。
+  listQuestionTasks,
+  sweepOrphanRunningTasks,
   failedTaskBacklog,
   readRuntimeVersion,
   // 0 筆的具名理由是純函式，開出入口才驗得到「三種 0 分得開」。
