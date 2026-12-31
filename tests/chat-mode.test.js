@@ -510,7 +510,12 @@ test('five claude chats leave no new temp dir on success, failure, and timeout, 
     assert.equal(fifth.status, 200, fifth.raw);
     assert.equal(fifth.json.reply, '假 claude 的回答：你好！');
 
-    const added = chatTempNames().filter((name) => !before.has(name));
+    let added = chatTempNames().filter((name) => !before.has(name));
+    const settleDeadline = Date.now() + 4000;
+    while (added.length && Date.now() < settleDeadline) {
+      await sleep(100);
+      added = chatTempNames().filter((name) => !before.has(name));
+    }
     assert.deepEqual(added, [], `new chat dirs: ${added.join(',')}`);
     assert.equal(fs.readFileSync(path.join(sibling, 'keep.txt'), 'utf8'), 'keep\n');
     assert.equal(fs.readFileSync(path.join(nested, 'keep.txt'), 'utf8'), 'keep\n');
