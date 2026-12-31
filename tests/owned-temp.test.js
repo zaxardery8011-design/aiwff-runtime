@@ -47,7 +47,7 @@ if (process.env.AIWFF_OWNED_TEMP_INNER !== '1') {
       '--test-name-pattern',
       'removeOwnedTempDir',
       path.join('tests', 'owned-temp.test.js'),
-    ], /ℹ tests 2/);
+    ], /^(?:ℹ|#) pass 2$/m);
   });
 
   test('pre-seeded user file survives the chat-mode sibling fixture', () => {
@@ -56,7 +56,7 @@ if (process.env.AIWFF_OWNED_TEMP_INNER !== '1') {
       '--test-name-pattern',
       'spare a sibling',
       path.join('tests', 'chat-mode.test.js'),
-    ], /ℹ tests 1/);
+    ], /^(?:ℹ|#) pass 1$/m);
   });
 }
 
