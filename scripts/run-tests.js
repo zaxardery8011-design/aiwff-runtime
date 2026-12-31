@@ -76,6 +76,7 @@ const steps = [
   ['--test', 'tests/owned-temp.test.js'],
   ['--test', 'tests/win-kill-tree.test.js'],
   ['--test', 'tests/claude-boundary.test.js'],
+  ['--test', 'tests/retry-and-upgrade.test.js'],
 ];
 
 const env = sandbox.childEnv(process.env, {

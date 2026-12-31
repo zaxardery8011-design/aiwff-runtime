@@ -1296,7 +1296,15 @@ function parkWorkspaceResult(taskId) {
     fs.renameSync(from, to);
     return;
   }
-  fs.rmSync(from, { force: true });
+  // 兩邊都有檔時改名留著，不刪：看不出哪一份比較完整，刪了就找不回來。
+  for (let index = 1; index <= 100; index += 1) {
+    const kept = path.join(taskWorkspacePath(taskId), `${taskId}.result.kept-resume-${index}.md`);
+    if (fs.existsSync(kept)) continue;
+    fs.renameSync(from, kept);
+    appendProgressText(taskId, `Previous result kept in workspace: ${kept}`);
+    return;
+  }
+  throw new Error('too many kept resume results');
 }
 
 // 真 Claude 在工作資料夾裡寫得出檔；成果先落在 cwd，這裡搬進 data/artifacts。
@@ -2138,7 +2146,47 @@ function shouldUseDangerousClaudeBypass() {
 
 const CLAUDE_BOUNDARY_MIN = [2, 1, 317];
 const CLAUDE_BOUNDARY_SETTINGS = path.join(ROOT_DIR, '.aiwff', 'claude-boundary.json');
+const CLAUDE_VERSION_TIMEOUT_MS = 20000;
 const claudeVersionCache = new Map();
+const claudeVersionInflight = new Map();
+const claudeLaunchTokens = new Map();
+const liveVersionProbes = new Set();
+let claudeSpawnsOpen = true;
+
+// 一張任務同時只有一個啟動擁有者。名額在寫 running 之前拿。
+// 上一輪還在等版本、工人還沒開：新的一輪接手，並立刻清掉舊的開工前計時器。
+// 工人已經開了就維持原規則，這輪拿不到名額，呼叫端什麼都不寫。
+function holdClaudeLaunch(taskId) {
+  if (liveWorkers.has(taskId)) return null;
+  const current = claudeLaunchTokens.get(taskId);
+  if (current && current.started) return null;
+  if (current && current.timer) clearTimeout(current.timer);
+  const token = Symbol('claude-launch');
+  claudeLaunchTokens.set(taskId, { token, timer: null, started: false });
+  return token;
+}
+
+function claudeLaunchOwner(taskId, token) {
+  const current = claudeLaunchTokens.get(taskId);
+  return current && current.token === token ? current : null;
+}
+
+function releaseClaudeLaunch(taskId, token) {
+  const current = claudeLaunchOwner(taskId, token);
+  if (!current) return;
+  if (current.timer) clearTimeout(current.timer);
+  claudeLaunchTokens.delete(taskId);
+}
+
+function rememberClaudeLaunchTimer(taskId, token, timer) {
+  const current = claudeLaunchOwner(taskId, token);
+  if (current) current.timer = timer;
+}
+
+function markClaudeLaunchStarted(taskId, token) {
+  const current = claudeLaunchOwner(taskId, token);
+  if (current) current.started = true;
+}
 
 function parseClaudeVersion(text) {
   const match = String(text || '').match(/(\d+)\.(\d+)\.(\d+)/);
@@ -2166,50 +2214,148 @@ function ensureClaudeBoundarySettings() {
   return CLAUDE_BOUNDARY_SETTINGS;
 }
 
-function readClaudeVersionText(cmd) {
-  const timeout = 20000;
+function spawnClaudeVersionProbe(cmd) {
   if (process.platform === 'win32') {
     const commandLine = [quoteWindowsCommand(cmd), quoteWindowsCommand('--version')].join(' ');
-    return spawnSync(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', commandLine], {
-      encoding: 'utf8',
-      timeout,
+    return spawn(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', commandLine], {
       windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
     });
   }
-  return spawnSync(cmd, ['--version'], { encoding: 'utf8', timeout, windowsHide: true });
+  return spawn(cmd, ['--version'], {
+    windowsHide: true,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+}
+
+async function reapVersionProbe(child) {
+  if (!child || child.exitCode != null || child.signalCode != null) return;
+  if (process.platform === 'win32') {
+    try { await killProcessTree(child); } catch (_) {}
+  } else {
+    try { child.kill('SIGKILL'); } catch (_) {}
+  }
+  if (child.exitCode == null && child.signalCode == null) {
+    await new Promise((resolve) => {
+      const timer = setTimeout(resolve, 5000);
+      child.once('close', () => {
+        clearTimeout(timer);
+        resolve();
+      });
+    });
+  }
+}
+
+function readClaudeVersionText(cmd) {
+  return new Promise((resolve) => {
+    let child;
+    try {
+      child = spawnClaudeVersionProbe(cmd);
+    } catch (error) {
+      resolve({ error, status: null, stdout: '', stderr: '' });
+      return;
+    }
+    liveVersionProbes.add(child);
+    let stdout = '';
+    let stderr = '';
+    let settled = false;
+    let probeTimedOut = false;
+    let timer = null;
+    const finish = (payload) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      liveVersionProbes.delete(child);
+      resolve(payload);
+    };
+    timer = setTimeout(() => {
+      probeTimedOut = true;
+      const error = new Error('claude --version timed out');
+      error.code = 'ETIMEDOUT';
+      reapVersionProbe(child).finally(() => {
+        finish({ error, status: null, stdout, stderr });
+      });
+    }, CLAUDE_VERSION_TIMEOUT_MS);
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stdout.on('data', (chunk) => { stdout += chunk; });
+    child.stderr.on('data', (chunk) => { stderr += chunk; });
+    child.on('error', (error) => finish({ error, status: null, stdout, stderr }));
+    child.on('close', (status) => {
+      if (probeTimedOut) return;
+      finish({ error: null, status, stdout, stderr });
+    });
+  });
+}
+
+function verdictFromVersionRun(ran) {
+  const version = parseClaudeVersion(`${ran.stdout || ''}\n${ran.stderr || ''}`);
+  if (ran.error || ran.status !== 0 || !version) {
+    const code = ran.error ? (ran.error.code || ran.error.message) : ran.status;
+    return {
+      ok: false,
+      version,
+      message: `不開啟真 worker：讀不到 claude --version（結束碼 ${code}）。需要 Claude Code 2.1.317 或更新，才擋得住工作資料夾以外的寫入。`,
+    };
+  }
+  if (!claudeVersionAllowsBoundary(version)) {
+    return {
+      ok: false,
+      version,
+      message: `不開啟真 worker：Claude Code 版本是 ${version.join('.')}，需要 2.1.317 或更新，才擋得住工作資料夾以外的寫入。請先升級 Claude Code。`,
+    };
+  }
+  return { ok: true, version, message: '' };
 }
 
 function inspectClaudeVersion(cmd) {
-  if (claudeVersionCache.has(cmd)) return claudeVersionCache.get(cmd);
-  let result;
-  try {
-    const ran = readClaudeVersionText(cmd);
-    const version = parseClaudeVersion(`${ran.stdout || ''}\n${ran.stderr || ''}`);
-    if (ran.error || ran.status !== 0 || !version) {
-      const code = ran.error ? (ran.error.code || ran.error.message) : ran.status;
+  if (claudeVersionCache.has(cmd)) return Promise.resolve(claudeVersionCache.get(cmd));
+  const existing = claudeVersionInflight.get(cmd);
+  if (existing) return existing;
+  const pending = (async () => {
+    let result;
+    try {
+      result = verdictFromVersionRun(await readClaudeVersionText(cmd));
+    } catch (error) {
       result = {
         ok: false,
-        version,
-        message: `不開啟真 worker：讀不到 claude --version（結束碼 ${code}）。需要 Claude Code 2.1.317 或更新，才擋得住工作資料夾以外的寫入。`,
+        version: null,
+        message: `不開啟真 worker：讀不到 claude --version（${error && error.code ? error.code : 'error'}）。需要 Claude Code 2.1.317 或更新。`,
       };
-    } else if (!claudeVersionAllowsBoundary(version)) {
-      result = {
-        ok: false,
-        version,
-        message: `不開啟真 worker：Claude Code 版本是 ${version.join('.')}，需要 2.1.317 或更新，才擋得住工作資料夾以外的寫入。請先升級 Claude Code。`,
-      };
-    } else {
-      result = { ok: true, version, message: '' };
     }
-  } catch (error) {
-    result = {
-      ok: false,
-      version: null,
-      message: `不開啟真 worker：讀不到 claude --version（${error && error.code ? error.code : 'error'}）。需要 Claude Code 2.1.317 或更新。`,
-    };
+    // 只記過關的結果。沒過的不記：使用者升級後，下一張任務或續跑就要重新檢查，不用重開 runtime。
+    if (result.ok) claudeVersionCache.set(cmd, result);
+    return result;
+  })();
+  // 同一個指令同時來的探測共用這一個 promise；記帳發生在第一次 await 之前。
+  claudeVersionInflight.set(cmd, pending);
+  pending.finally(() => {
+    if (claudeVersionInflight.get(cmd) === pending) claudeVersionInflight.delete(cmd);
+  });
+  return pending;
+}
+
+function stopClaudeVersionProbes() {
+  claudeSpawnsOpen = false;
+  for (const child of liveVersionProbes) {
+    if (!child || !child.pid) continue;
+    if (process.platform === 'win32') {
+      try {
+        spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
+      } catch (_) {}
+    } else {
+      try { child.kill('SIGKILL'); } catch (_) {}
+    }
   }
-  claudeVersionCache.set(cmd, result);
-  return result;
+}
+
+function installClaudeShutdownGate() {
+  const shutdown = (code) => {
+    stopClaudeVersionProbes();
+    process.exit(code);
+  };
+  process.on('SIGTERM', () => shutdown(143));
+  process.on('SIGINT', () => shutdown(130));
 }
 
 function appendClaudeBoundaryArgs(args) {
@@ -2263,10 +2409,131 @@ async function spawnClaudeWorker(task, attempt = 1) {
   } catch (error) {
     logStderr('win-kill-tree warmup failed', error);
   }
+  // 自動重試前，上一棒寫到一半的成果先改名留在工作資料夾。
+  // 不移開的話，這一棒安靜結束也會被當成做完，交出去的是上一棒的半成品。
+  if (attempt > 1) {
+    let parked = null;
+    try {
+      parked = parkAgyLeftoverResult(task.id, attempt - 1);
+    } catch (error) {
+      failAgyBeforeSpawn(
+        task,
+        attempt,
+        `claude could not set aside the previous result before retry (${(error && (error.code || error.message)) || 'unknown'}); full text remains at ${workspaceResultFile(task.id)}`,
+      );
+      return;
+    }
+    if (parked.errors.length) {
+      const { from, error } = parked.errors[0];
+      failAgyBeforeSpawn(
+        task,
+        attempt,
+        `claude could not set aside the previous result before retry (${(error && (error.code || error.message)) || 'unknown'}); full text remains at ${from}`,
+      );
+      return;
+    }
+    for (const kept of parked.kept) {
+      appendProgressText(task.id, `Previous result kept in workspace: ${kept}`);
+    }
+  }
   ensureDirectories();
   const claudeCmd = process.env.CLAUDE_CMD || 'claude';
-  const fullPrompt = buildClaudePrompt(task);
-  const runningTask = updateTaskStatus(task, 'running');
+  const launchToken = holdClaudeLaunch(task.id);
+  if (!launchToken) return;
+  // 名額已在手上、close 還沒掛上。這段任何丟錯：仍是擁有者且任務還在 running 才結案；
+  // 否則只清自己的計時器與名額。工人已開就先停掉，名額等它結束才放。
+  let child = null;
+  let launched = false;
+  let closeBound = false;
+  let spawnError = null;
+  let stderr = '';
+  let stdout = '';
+  let timedOut = false;
+  let timer = null;
+  let runningTask = null;
+  let startupFailed = null;
+  let startupSettled = false;
+  const phaseTracker = createWorkerPhaseTracker('spawn');
+  const clearOwnTimer = () => {
+    clearTimeout(timer);
+    timer = null;
+    const current = claudeLaunchOwner(task.id, launchToken);
+    if (current && current.timer) {
+      clearTimeout(current.timer);
+      current.timer = null;
+    }
+  };
+  const releaseOwnSlot = () => {
+    clearOwnTimer();
+    releaseClaudeLaunch(task.id, launchToken);
+  };
+  const settleStartupFailure = (reason) => {
+    if (startupSettled) return;
+    const owner = claudeLaunchOwner(task.id, launchToken);
+    const current = owner ? (readTaskSafely(task.id, 'claude launch abort') || runningTask) : null;
+    if (!owner || !current || current.status !== 'running') return;
+    startupSettled = true;
+    failAgyBeforeSpawn(current, attempt, reason);
+  };
+  const stopStartedWorker = () => {
+    if (!child) return;
+    if (!closeBound) {
+      closeBound = true;
+      try {
+        child.on('close', () => {
+          settleStartupFailure(startupFailed);
+          releaseClaudeLaunch(task.id, launchToken);
+          clearTimeout(timer);
+        });
+      } catch (error) {
+        logStderr('claude launch abort close bind failed', error);
+        releaseClaudeLaunch(task.id, launchToken);
+        clearTimeout(timer);
+      }
+    }
+    if (process.platform === 'win32') {
+      killProcessTree(child).catch((error) => {
+        logStderr('claude launch abort kill failed', error);
+        try { child.kill(); } catch (_) {}
+      });
+      return;
+    }
+    try { child.kill(); } catch (error) {
+      logStderr('claude launch abort kill failed', error);
+    }
+  };
+  const abortLaunch = (error) => {
+    const detail = error && error.message ? error.message : ((error && error.code) || 'unknown');
+    const reason = `claude could not finish starting the worker: ${detail}`;
+    startupFailed = reason;
+    try {
+      if (launched && child) {
+        clearOwnTimer();
+        stopStartedWorker();
+        settleStartupFailure(reason);
+        return;
+      }
+      const owner = claudeLaunchOwner(task.id, launchToken);
+      if (!owner) {
+        clearOwnTimer();
+        return;
+      }
+      const current = readTaskSafely(task.id, 'claude launch abort') || runningTask;
+      if (!current || current.status !== 'running') {
+        releaseOwnSlot();
+        return;
+      }
+      try {
+        settleStartupFailure(reason);
+      } finally {
+        releaseOwnSlot();
+      }
+    } catch (settleError) {
+      logStderr('claude launch abort settle failed', settleError);
+    }
+  };
+  try {
+  runningTask = updateTaskStatus(task, 'running');
   const timeoutMs = normalizeWorkerTimeoutSec(task) * 1000;
   const workerCwd = taskWorkspacePath(task.id);
   fs.mkdirSync(workerCwd, { recursive: true });
@@ -2285,36 +2552,94 @@ async function spawnClaudeWorker(task, attempt = 1) {
     appendProgressText(task.id, warning);
   }
   if (!workerCommandExists(claudeCmd, workerCwd)) {
+    releaseClaudeLaunch(task.id, launchToken);
     settleEnvFailure(runningTask, `worker command not found: ${claudeCmd}`, envFailureOf('missing_tool'), attempt);
     return;
   }
-  const versionGate = inspectClaudeVersion(claudeCmd);
+  const armTimer = () => {
+    if (!claudeLaunchOwner(task.id, launchToken)) return;
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      // 先核對還是不是這一輪，再看任務狀態。被接手的那次只離開，不改任務、不放掉新名額。
+      if (!claudeLaunchOwner(task.id, launchToken)) return;
+      if (!launched) {
+        const current = readTaskSafely(task.id, 'claude pre-launch timeout');
+        if (!current || current.status !== 'running') {
+          releaseClaudeLaunch(task.id, launchToken);
+          return;
+        }
+        timedOut = true;
+        const blockedTask = markTaskBlockedByTimeout(task.id, runningTask, phaseTracker);
+        if (blockedTask) onTaskSettled(blockedTask);
+        return;
+      }
+      // 先停整棵行程再記帳。慢的 taskkill 會讓下一個 1.2 秒步驟在空檔寫進 checkpoint。
+      // 身分綁定逾時會丟錯；這裡接住，帳照樣記逾時，停不掉就寫明，狀態離開 running。
+      timedOut = true;
+      settleWorkerTimeout(child, task.id, runningTask, phaseTracker).catch((error) => {
+        logStderr('timeout settle failed', error);
+      });
+    }, timeoutMs);
+    rememberClaudeLaunchTimer(task.id, launchToken, timer);
+  };
+  const abandonLaunch = () => {
+    if (!launched) releaseClaudeLaunch(task.id, launchToken);
+  };
+  // 等版本這段也算進任務逾時。過關後才把工人的逾時整段重新計，探測本身不吃掉工作時間。
+  armTimer();
+  const versionGate = await inspectClaudeVersion(claudeCmd);
+  if (!claudeLaunchOwner(task.id, launchToken)) {
+    clearTimeout(timer);
+    return;
+  }
+  const latestTask = readTaskSafely(task.id, 'claude version gate');
+  const dropped = timedOut || !claudeSpawnsOpen || !latestTask || latestTask.status !== 'running';
+  if (dropped) {
+    if (!timedOut) clearTimeout(timer);
+    abandonLaunch();
+    return;
+  }
   if (!versionGate.ok) {
+    if (!claudeLaunchOwner(task.id, launchToken)) {
+      clearTimeout(timer);
+      return;
+    }
+    const fresh = readTaskSafely(task.id, 'claude version refusal');
+    if (!fresh || fresh.status !== 'running') {
+      clearTimeout(timer);
+      abandonLaunch();
+      return;
+    }
+    clearTimeout(timer);
+    abandonLaunch();
     logStderr('claude version refused', versionGate.message);
-    settleEnvFailure(runningTask, versionGate.message, {
+    settleEnvFailure(fresh, versionGate.message, {
       cause: 'claude_version',
       retryable: false,
       hint: versionGate.message,
     }, attempt);
     return;
   }
-  const phaseTracker = createWorkerPhaseTracker('spawn');
+  if (!claudeLaunchOwner(task.id, launchToken)) {
+    clearTimeout(timer);
+    return;
+  }
+  const spawnTask = readTaskSafely(task.id, 'claude spawn');
+  if (!spawnTask || spawnTask.status !== 'running') {
+    clearTimeout(timer);
+    abandonLaunch();
+    return;
+  }
+  // 用 await 之後讀回的這一輪任務組 prompt，續跑的回答與 resume_count 才不會是上一輪的。
+  // 讀檔失敗發生在開工人之前，不會留下已啟動的名額。
+  const prompt = buildClaudePrompt(spawnTask);
+  armTimer();
   appendProgressText(task.id, `Claude spawn args=${JSON.stringify(args)} cwd=${workerCwd}`);
-  const child = spawnClaudeProcess(claudeCmd, args, { cwd: workerCwd });
+  child = spawnClaudeProcess(claudeCmd, args, { cwd: workerCwd });
+  launched = true;
+  markClaudeLaunchStarted(task.id, launchToken);
   rememberWinIdentity(child);
   trackWorker(task.id, child);
-  let spawnError = null;
-  let stderr = '';
-  let stdout = '';
-  let timedOut = false;
-  const timer = setTimeout(() => {
-    timedOut = true;
-    // 先停整棵行程再記帳。慢的 taskkill 會讓下一個 1.2 秒步驟在空檔寫進 checkpoint。
-    // 身分綁定逾時會丟錯；這裡接住，帳照樣記逾時，停不掉就寫明，狀態離開 running。
-    settleWorkerTimeout(child, task.id, runningTask, phaseTracker).catch((error) => {
-      logStderr('timeout settle failed', error);
-    });
-  }, timeoutMs);
 
   pipeStdoutProgress(task.id, child.stdout);
   // headless 棒「內部錯誤後無輸出地掛住」時，stdout/stderr 兩邊都是空的；
@@ -2337,11 +2662,18 @@ async function spawnClaudeWorker(task, attempt = 1) {
   child.stdin.on('error', (error) => {
     stderr += `\nstdin error: ${error.message}`;
   });
-  child.stdin.end(fullPrompt);
+  child.stdin.end(prompt);
   // prompt 已交出去：卡在這裡代表對面收了題目但一個字都還沒回。
   phaseTracker.enter('prompt_sent');
 
   child.on('close', (code, signal) => {
+    if (startupFailed) {
+      settleStartupFailure(startupFailed);
+      releaseClaudeLaunch(task.id, launchToken);
+      clearTimeout(timer);
+      return;
+    }
+    releaseClaudeLaunch(task.id, launchToken);
     clearTimeout(timer);
     if (timedOut) {
       return;
@@ -2407,6 +2739,10 @@ async function spawnClaudeWorker(task, attempt = 1) {
     });
     onTaskSettled(failedTask);
   });
+  closeBound = true;
+  } catch (error) {
+    abortLaunch(error);
+  }
 }
 
 function shouldUseMockWorker() {
@@ -5107,6 +5443,7 @@ function startTelegramIfConfigured() {
 
 function main() {
   installProcessGuards();
+  installClaudeShutdownGate();
   ensureDirectories();
   const { generated } = initRuntimeToken();
   const server = createRuntimeServer();

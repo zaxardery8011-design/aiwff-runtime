@@ -321,6 +321,8 @@ AIWFF_CLAUDE_ALLOWED_TOOLS=Write
 
 真 worker 還會帶 `--settings`，指向專案裡的 `.aiwff/claude-boundary.json`（不進版控）。內容是 `permissions.blockWritesOutsideWorkingDirectories`。這道擋的是寫到該任務工作資料夾和 `--add-dir` 的 `data/artifacts` 以外的 Write、Edit、NotebookEdit。擋不住一般命令、MCP、hook。`Bash` 和 `PowerShell` 仍在拒絕清單。Claude Code 低於 2.1.317，或 `claude --version` 讀不到，真 worker 不啟動，終端會印出要先升級。把允許工具從 `Write` 改成 `Write(*)` 不是這道牆。
 
+如果你平常用 `apiKeyHelper` 登入 Claude，請在 `.env` 加 `AIWFF_CLAUDE_USER_SETTINGS=1`。沒加的話，真 worker 會說 `Not logged in · Please run /login`，這時重新登入也沒用。加了之後，你的全域設定和 hook 也會一起帶進去。
+
 #### 3.3.3 重開 runtime
 
 先按 `Ctrl+C` 停掉原本的 `npm run web`，再跑一次：
