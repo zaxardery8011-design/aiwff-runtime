@@ -24,7 +24,7 @@ function freePort() {
   });
 }
 
-function request(port, method, route, body) {
+function request(port, method, route, body, timeoutMs) {
   return new Promise((resolve, reject) => {
     const req = http.request({
       port, method, path: route, host: '127.0.0.1',
@@ -36,17 +36,41 @@ function request(port, method, route, body) {
         try { resolve({ status: res.statusCode, body: JSON.parse(text) }); } catch (error) { reject(error); }
       });
     });
+    if (timeoutMs) req.setTimeout(timeoutMs, () => req.destroy(new Error('request timeout')));
     req.on('error', reject);
     req.end(body ? JSON.stringify(body) : undefined);
   });
 }
 
-async function withDaemon(run) {
+let daemonQueue = Promise.resolve();
+
+async function withDaemon(run, extraEnv = {}) {
+  const previous = daemonQueue;
+  let release;
+  daemonQueue = new Promise((resolve) => { release = resolve; });
+  await previous;
+  try {
+    return await startDaemon(run, extraEnv);
+  } finally {
+    release();
+  }
+}
+
+async function startDaemon(run, extraEnv = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aiwff-fake-'));
   const script = path.join(dir, 'fake.js');
   fs.writeFileSync(script, `
 const fs = require('fs'); const path = require('path'); const dir = ${JSON.stringify(dir)};
-if (process.argv[2] === '--version') { process.stdout.write(fs.readFileSync(path.join(dir, 'version'), 'utf8')); process.exit(0); }
+if (process.argv[2] === '--version') {
+  fs.appendFileSync(path.join(dir, 'probes'), '1');
+  let mode = 'fast';
+  try { mode = fs.readFileSync(path.join(dir, 'version-mode'), 'utf8').trim(); } catch (e) {}
+  if (mode === 'hang') { fs.writeFileSync(path.join(dir, 'probe.pid'), String(process.pid)); setInterval(() => {}, 1000000); return; }
+  if (mode === 'delay-fail') { setTimeout(() => process.exit(1), 800); return; }
+  const write = () => { process.stdout.write(fs.readFileSync(path.join(dir, 'version'), 'utf8')); process.exit(0); };
+  if (mode === 'slow') { setTimeout(write, 700); return; }
+  write();
+}
 process.stdin.resume(); process.stdin.on('end', () => {
   const mode = fs.readFileSync(path.join(dir, 'mode'), 'utf8');
   fs.appendFileSync(path.join(dir, 'runs'), 'x');
@@ -68,7 +92,7 @@ process.stdin.resume(); process.stdin.on('end', () => {
   const port = await freePort();
   const daemon = spawn(process.execPath, ['agent/index.js'], {
     cwd: ROOT,
-    env: { ...process.env, PORT: String(port), MOCK_WORKER: '', ENABLE_REAL_CLAUDE_WORKER: '1', CLAUDE_CMD: command, AIWFF_RUNTIME_TOKEN: TOKEN, MAX_TASK_RETRIES: '1', RETRY_BACKOFF_MS: '50' },
+    env: { ...process.env, PORT: String(port), MOCK_WORKER: '', ENABLE_REAL_CLAUDE_WORKER: '1', CLAUDE_CMD: command, AIWFF_RUNTIME_TOKEN: TOKEN, MAX_TASK_RETRIES: '1', RETRY_BACKOFF_MS: '50', ...extraEnv },
     stdio: 'ignore',
   });
   const settle = async (id) => {
@@ -88,8 +112,16 @@ process.stdin.resume(); process.stdin.on('end', () => {
       }
     }
     const create = async () => (await request(port, 'POST', '/api/tasks', { title: 't', instruction: 'i', timeout_sec: 30 })).body.id;
-    await run({ port, put, settle, create });
+    const readTask = (id) => JSON.parse(fs.readFileSync(path.join(ROOT, 'data', 'tasks', `${id}.json`), 'utf8'));
+    await run({ port, put, settle, create, dir, readTask });
   } finally {
+    try {
+      const probePid = Number(fs.readFileSync(path.join(dir, 'probe.pid'), 'utf8'));
+      if (probePid > 0) {
+        if (win) spawnSync('taskkill', ['/PID', String(probePid), '/T', '/F'], { stdio: 'ignore' });
+        else { try { process.kill(probePid, 'SIGKILL'); } catch (_) {} }
+      }
+    } catch (_) {}
     if (win) spawnSync('taskkill', ['/PID', String(daemon.pid), '/T', '/F'], { stdio: 'ignore' });
     else daemon.kill();
     fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
@@ -149,3 +181,112 @@ test('own temp dir is removed even when the temp root sits behind a link', () =>
     fs.rmSync(base, { recursive: true, force: true });
   }
 });
+
+test('parking throw before a Claude retry fails the task and leaves the original file', { timeout: 60000 }, () => withDaemon(async ({ put, settle, create, dir, readTask }) => {
+  put('mode', 'half');
+  const id = await create();
+  let scheduled = false;
+  for (const end = Date.now() + 20000; Date.now() < end && !scheduled; await sleep(50)) {
+    try {
+      const task = readTask(id);
+      scheduled = task.status === 'running' && task.retry_count === 1;
+    } catch (_) {}
+  }
+  assert.equal(scheduled, true);
+  const artifact = path.join(ROOT, 'data', 'artifacts', `${id}.result.md`);
+  const workspaceDir = path.join(ROOT, 'data', 'workspaces', id);
+  fs.mkdirSync(path.dirname(artifact), { recursive: true });
+  fs.copyFileSync(path.join(workspaceDir, `${id}.result.md`), artifact);
+  fs.rmSync(workspaceDir, { recursive: true, force: true });
+  fs.writeFileSync(workspaceDir, 'not-a-directory');
+  const failed = await settle(id);
+  assert.equal(failed.status, 'failed');
+  assert.equal(failed.retry_count, 1);
+  assert.match(failed.error, /could not set aside the previous result/);
+  const progress = fs.readFileSync(path.join(ROOT, 'data', 'tasks', `${id}.progress.jsonl`), 'utf8');
+  assert.match(progress, /could not set aside the previous result/);
+  assert.equal(fs.readFileSync(artifact, 'utf8'), 'HALF');
+  assert.equal(fs.existsSync(path.join(workspaceDir, `${id}.result.kept-attempt-1.md`)), false);
+  assert.equal(fs.readFileSync(path.join(dir, 'runs'), 'utf8'), 'x');
+}, { RETRY_BACKOFF_MS: '5000' }));
+
+test('health answers while claude --version is stuck', { timeout: 30000 }, () => withDaemon(async ({ port, put }) => {
+  put('version-mode', 'hang');
+  const pending = request(port, 'POST', '/api/tasks', { title: 't', instruction: 'i', timeout_sec: 30 });
+  pending.catch(() => {});
+  await sleep(200);
+  const started = Date.now();
+  let health;
+  try {
+    health = await request(port, 'GET', '/api/health', undefined, 1500);
+  } catch (error) {
+    assert.fail(`health did not answer while version probe was stuck: ${error.message}`);
+  }
+  assert.equal(health.status, 200);
+  assert.ok(Date.now() - started < 1500, `health took ${Date.now() - started}ms`);
+}));
+
+test('a failed version check does not stick, so a later task sees the upgraded Claude', { timeout: 60000 }, () => withDaemon(async ({ put, settle, create }) => {
+  put('version', '2.1.316\n');
+  const first = await create();
+  assert.equal((await settle(first)).env_cause, 'claude_version');
+  put('version', '2.1.354\n');
+  const second = await create();
+  assert.equal((await settle(second)).status, 'done');
+}));
+
+test('two tasks at once only probe claude --version once', { timeout: 60000 }, () => withDaemon(async ({ port, put, settle, dir }) => {
+  put('version-mode', 'delay-fail');
+  put('version', '2.1.354\n');
+  const [first, second] = await Promise.all([
+    request(port, 'POST', '/api/tasks', { title: 'a', instruction: 'i', timeout_sec: 30 }),
+    request(port, 'POST', '/api/tasks', { title: 'b', instruction: 'i', timeout_sec: 30 }),
+  ]);
+  assert.equal(first.status, 201);
+  assert.equal(second.status, 201);
+  assert.equal((await settle(first.body.id)).env_cause, 'claude_version');
+  assert.equal((await settle(second.body.id)).env_cause, 'claude_version');
+  assert.equal(fs.readFileSync(path.join(dir, 'probes'), 'utf8'), '1');
+  assert.equal(fs.existsSync(path.join(dir, 'runs')), false);
+}));
+
+test('a task cancelled during the version probe does not gain a worker', { timeout: 30000 }, () => withDaemon(async ({ put, create, dir, readTask }) => {
+  put('version-mode', 'slow');
+  put('version', '2.1.354\n');
+  const id = await create();
+  let sawRunning = false;
+  for (const end = Date.now() + 5000; Date.now() < end && !sawRunning; await sleep(20)) {
+    try { sawRunning = readTask(id).status === 'running'; } catch (_) {}
+  }
+  assert.equal(sawRunning, true);
+  const task = readTask(id);
+  task.status = 'failed';
+  task.error = 'cancelled';
+  fs.writeFileSync(path.join(ROOT, 'data', 'tasks', `${id}.json`), JSON.stringify(task));
+  await sleep(1200);
+  const after = readTask(id);
+  assert.equal(after.status, 'failed');
+  assert.equal(after.error, 'cancelled');
+  assert.equal(fs.existsSync(path.join(dir, 'runs')), false);
+}));
+
+test('a task timeout during the version probe does not start a worker', { timeout: 30000 }, () => withDaemon(async ({ port, put, dir }) => {
+  put('version-mode', 'hang');
+  const pending = request(port, 'POST', '/api/tasks', { title: 't', instruction: 'i', timeout_sec: 1 });
+  pending.catch(() => {});
+  let blocked = null;
+  for (const end = Date.now() + 8000; Date.now() < end && !blocked; await sleep(100)) {
+    const tasksDir = path.join(ROOT, 'data', 'tasks');
+    if (!fs.existsSync(tasksDir)) continue;
+    for (const name of fs.readdirSync(tasksDir)) {
+      if (!name.endsWith('.json') || name.endsWith('.progress.json')) continue;
+      try {
+        const task = JSON.parse(fs.readFileSync(path.join(tasksDir, name), 'utf8'));
+        if (task.blocked_reason === 'timeout') blocked = task;
+      } catch (_) {}
+    }
+  }
+  assert.ok(blocked, 'task did not time out during the version probe');
+  assert.equal(blocked.status, 'blocked');
+  assert.equal(fs.existsSync(path.join(dir, 'runs')), false);
+}));
