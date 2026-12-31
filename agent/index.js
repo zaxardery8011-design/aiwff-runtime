@@ -2153,15 +2153,39 @@ const claudeLaunchTokens = new Map();
 const liveVersionProbes = new Set();
 let claudeSpawnsOpen = true;
 
+// 一張任務同時只有一個啟動擁有者。名額在寫 running 之前拿。
+// 上一輪還在等版本、工人還沒開：新的一輪接手，並立刻清掉舊的開工前計時器。
+// 工人已經開了就維持原規則，這輪拿不到名額，呼叫端什麼都不寫。
 function holdClaudeLaunch(taskId) {
-  if (claudeLaunchTokens.has(taskId) || liveWorkers.has(taskId)) return null;
+  if (liveWorkers.has(taskId)) return null;
+  const current = claudeLaunchTokens.get(taskId);
+  if (current && current.started) return null;
+  if (current && current.timer) clearTimeout(current.timer);
   const token = Symbol('claude-launch');
-  claudeLaunchTokens.set(taskId, token);
+  claudeLaunchTokens.set(taskId, { token, timer: null, started: false });
   return token;
 }
 
+function claudeLaunchOwner(taskId, token) {
+  const current = claudeLaunchTokens.get(taskId);
+  return current && current.token === token ? current : null;
+}
+
 function releaseClaudeLaunch(taskId, token) {
-  if (claudeLaunchTokens.get(taskId) === token) claudeLaunchTokens.delete(taskId);
+  const current = claudeLaunchOwner(taskId, token);
+  if (!current) return;
+  if (current.timer) clearTimeout(current.timer);
+  claudeLaunchTokens.delete(taskId);
+}
+
+function rememberClaudeLaunchTimer(taskId, token, timer) {
+  const current = claudeLaunchOwner(taskId, token);
+  if (current) current.timer = timer;
+}
+
+function markClaudeLaunchStarted(taskId, token) {
+  const current = claudeLaunchOwner(taskId, token);
+  if (current) current.started = true;
 }
 
 function parseClaudeVersion(text) {
@@ -2414,7 +2438,8 @@ async function spawnClaudeWorker(task, attempt = 1) {
   }
   ensureDirectories();
   const claudeCmd = process.env.CLAUDE_CMD || 'claude';
-  const fullPrompt = buildClaudePrompt(task);
+  const launchToken = holdClaudeLaunch(task.id);
+  if (!launchToken) return;
   const runningTask = updateTaskStatus(task, 'running');
   const timeoutMs = normalizeWorkerTimeoutSec(task) * 1000;
   const workerCwd = taskWorkspacePath(task.id);
@@ -2434,11 +2459,10 @@ async function spawnClaudeWorker(task, attempt = 1) {
     appendProgressText(task.id, warning);
   }
   if (!workerCommandExists(claudeCmd, workerCwd)) {
+    releaseClaudeLaunch(task.id, launchToken);
     settleEnvFailure(runningTask, `worker command not found: ${claudeCmd}`, envFailureOf('missing_tool'), attempt);
     return;
   }
-  const launchToken = holdClaudeLaunch(task.id);
-  if (!launchToken) return;
   const phaseTracker = createWorkerPhaseTracker('spawn');
   let child = null;
   let launched = false;
@@ -2448,20 +2472,30 @@ async function spawnClaudeWorker(task, attempt = 1) {
   let timedOut = false;
   let timer = null;
   const armTimer = () => {
+    if (!claudeLaunchOwner(task.id, launchToken)) return;
     clearTimeout(timer);
     timer = setTimeout(() => {
-      timedOut = true;
+      // 先核對還是不是這一輪，再看任務狀態。被接手的那次只離開，不改任務、不放掉新名額。
+      if (!claudeLaunchOwner(task.id, launchToken)) return;
       if (!launched) {
+        const current = readTaskSafely(task.id, 'claude pre-launch timeout');
+        if (!current || current.status !== 'running') {
+          releaseClaudeLaunch(task.id, launchToken);
+          return;
+        }
+        timedOut = true;
         const blockedTask = markTaskBlockedByTimeout(task.id, runningTask, phaseTracker);
         if (blockedTask) onTaskSettled(blockedTask);
         return;
       }
       // 先停整棵行程再記帳。慢的 taskkill 會讓下一個 1.2 秒步驟在空檔寫進 checkpoint。
       // 身分綁定逾時會丟錯；這裡接住，帳照樣記逾時，停不掉就寫明，狀態離開 running。
+      timedOut = true;
       settleWorkerTimeout(child, task.id, runningTask, phaseTracker).catch((error) => {
         logStderr('timeout settle failed', error);
       });
     }, timeoutMs);
+    rememberClaudeLaunchTimer(task.id, launchToken, timer);
   };
   const abandonLaunch = () => {
     if (!launched) releaseClaudeLaunch(task.id, launchToken);
@@ -2469,18 +2503,46 @@ async function spawnClaudeWorker(task, attempt = 1) {
   // 等版本這段也算進任務逾時。過關後才把工人的逾時整段重新計，探測本身不吃掉工作時間。
   armTimer();
   const versionGate = await inspectClaudeVersion(claudeCmd);
+  if (!claudeLaunchOwner(task.id, launchToken)) {
+    clearTimeout(timer);
+    return;
+  }
   const latestTask = readTaskSafely(task.id, 'claude version gate');
   const dropped = timedOut || !claudeSpawnsOpen || !latestTask || latestTask.status !== 'running';
-  if (dropped || !versionGate.ok) {
+  if (dropped) {
     if (!timedOut) clearTimeout(timer);
     abandonLaunch();
-    if (dropped) return;
+    return;
+  }
+  if (!versionGate.ok) {
+    if (!claudeLaunchOwner(task.id, launchToken)) {
+      clearTimeout(timer);
+      return;
+    }
+    const fresh = readTaskSafely(task.id, 'claude version refusal');
+    if (!fresh || fresh.status !== 'running') {
+      clearTimeout(timer);
+      abandonLaunch();
+      return;
+    }
+    clearTimeout(timer);
+    abandonLaunch();
     logStderr('claude version refused', versionGate.message);
-    settleEnvFailure(runningTask, versionGate.message, {
+    settleEnvFailure(fresh, versionGate.message, {
       cause: 'claude_version',
       retryable: false,
       hint: versionGate.message,
     }, attempt);
+    return;
+  }
+  if (!claudeLaunchOwner(task.id, launchToken)) {
+    clearTimeout(timer);
+    return;
+  }
+  const spawnTask = readTaskSafely(task.id, 'claude spawn');
+  if (!spawnTask || spawnTask.status !== 'running') {
+    clearTimeout(timer);
+    abandonLaunch();
     return;
   }
   armTimer();
@@ -2493,6 +2555,7 @@ async function spawnClaudeWorker(task, attempt = 1) {
     throw error;
   }
   launched = true;
+  markClaudeLaunchStarted(task.id, launchToken);
   rememberWinIdentity(child);
   trackWorker(task.id, child);
 
@@ -2517,7 +2580,7 @@ async function spawnClaudeWorker(task, attempt = 1) {
   child.stdin.on('error', (error) => {
     stderr += `\nstdin error: ${error.message}`;
   });
-  child.stdin.end(fullPrompt);
+  child.stdin.end(buildClaudePrompt(spawnTask));
   // prompt 已交出去：卡在這裡代表對面收了題目但一個字都還沒回。
   phaseTracker.enter('prompt_sent');
 

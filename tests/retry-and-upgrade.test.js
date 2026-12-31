@@ -1,5 +1,6 @@
 require('./helpers/sandbox').enter();
-// 四件事：升級 Claude 後不用重開 runtime；自動重試不拿上一棒的半成品交差；續跑時不刪工作資料夾那份成果；暫存夾上層是連結時仍刪得掉自己建的夾。
+// 升級 Claude 後不用重開 runtime；自動重試不拿上一棒的半成品交差；續跑時不刪工作資料夾那份成果；暫存夾上層是連結時仍刪得掉自己建的夾。
+// 啟動擁有權：版本探測還沒開工人時，續跑接手；不是當下擁有者的那次不准寫任務、不准開工、不准結案。
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const http = require('node:http');
@@ -66,12 +67,31 @@ if (process.argv[2] === '--version') {
   let mode = 'fast';
   try { mode = fs.readFileSync(path.join(dir, 'version-mode'), 'utf8').trim(); } catch (e) {}
   if (mode === 'hang') { fs.writeFileSync(path.join(dir, 'probe.pid'), String(process.pid)); setInterval(() => {}, 1000000); return; }
+  if (mode === 'hold') {
+    fs.writeFileSync(path.join(dir, 'probe.pid'), String(process.pid));
+    fs.writeFileSync(path.join(dir, 'probe-holding'), '1');
+    const releasePath = path.join(dir, 'version-release');
+    const look = () => {
+      let action = '';
+      try { action = fs.readFileSync(releasePath, 'utf8').trim(); } catch (e) { setTimeout(look, 20); return; }
+      if (action === 'fail') process.exit(1);
+      process.stdout.write(fs.readFileSync(path.join(dir, 'version'), 'utf8'));
+      process.exit(0);
+    };
+    look();
+    return;
+  }
   if (mode === 'delay-fail') { setTimeout(() => process.exit(1), 800); return; }
   const write = () => { process.stdout.write(fs.readFileSync(path.join(dir, 'version'), 'utf8')); process.exit(0); };
   if (mode === 'slow') { setTimeout(write, 700); return; }
   write();
 }
-process.stdin.resume(); process.stdin.on('end', () => {
+process.stdin.resume();
+process.stdin.setEncoding('utf8');
+let promptText = '';
+process.stdin.on('data', (chunk) => { promptText += chunk; });
+process.stdin.on('end', () => {
+  fs.writeFileSync(path.join(dir, 'prompt'), promptText);
   const mode = fs.readFileSync(path.join(dir, 'mode'), 'utf8');
   fs.appendFileSync(path.join(dir, 'runs'), 'x');
   const n = fs.readFileSync(path.join(dir, 'runs'), 'utf8').length;
@@ -288,5 +308,123 @@ test('a task timeout during the version probe does not start a worker', { timeou
   }
   assert.ok(blocked, 'task did not time out during the version probe');
   assert.equal(blocked.status, 'blocked');
+  assert.equal(fs.existsSync(path.join(dir, 'runs')), false);
+}));
+
+function waitUntil(predicate, timeoutMs = 8000) {
+  return new Promise((resolve, reject) => {
+    const end = Date.now() + timeoutMs;
+    const look = () => {
+      let value = null;
+      try { value = predicate(); } catch (_) { value = null; }
+      if (value) {
+        resolve(value);
+        return;
+      }
+      if (Date.now() >= end) {
+        reject(new Error('condition not met'));
+        return;
+      }
+      setTimeout(look, 20);
+    };
+    look();
+  });
+}
+
+const ROUND2_ANSWER = 'ROUND2-ANSWER';
+
+async function resumeWhileProbeHeld(ctx, { timeoutSec, leaveRunning, release }) {
+  const { port, put, dir, readTask } = ctx;
+  put('version-mode', 'hold');
+  put('version', '2.1.354\n');
+  const created = await request(port, 'POST', '/api/tasks', {
+    title: 't', instruction: 'i', timeout_sec: timeoutSec,
+  });
+  assert.equal(created.status, 201);
+  const id = created.body.id;
+  if (leaveRunning) {
+    await waitUntil(() => readTask(id).status === 'running' && fs.existsSync(path.join(dir, 'probe-holding')));
+    const task = readTask(id);
+    task.status = 'failed';
+    task.error = 'cancelled';
+    fs.writeFileSync(path.join(ROOT, 'data', 'tasks', `${id}.json`), JSON.stringify(task));
+  } else {
+    await waitUntil(() => {
+      const task = readTask(id);
+      return task.status === 'blocked' && task.blocked_reason === 'timeout' && fs.existsSync(path.join(dir, 'probe-holding'));
+    });
+  }
+  const resumed = await request(port, 'POST', `/api/tasks/${id}/resume`, { answer: ROUND2_ANSWER });
+  assert.equal(resumed.status, 202);
+  assert.equal(resumed.body.task.resume_count, 1);
+  assert.equal(resumed.body.task.resume_answer, ROUND2_ANSWER);
+  await waitUntil(() => {
+    const task = readTask(id);
+    return task.status === 'running' && task.resume_count === 1;
+  });
+  put('version-release', release);
+  return id;
+}
+
+test('launch owner: timeout then immediate resume uses the new prompt when the version passes', { timeout: 30000 }, () => withDaemon(async (ctx) => {
+  const id = await resumeWhileProbeHeld(ctx, { timeoutSec: 2, leaveRunning: false, release: 'ok' });
+  const done = await waitUntil(() => {
+    const task = ctx.readTask(id);
+    return task.status === 'done' && task.resume_count === 1 ? task : null;
+  });
+  assert.equal(done.resume_answer, ROUND2_ANSWER);
+  assert.equal(fs.readFileSync(path.join(ctx.dir, 'runs'), 'utf8'), 'x');
+  assert.match(fs.readFileSync(path.join(ctx.dir, 'prompt'), 'utf8'), /ROUND2-ANSWER/);
+}));
+
+test('launch owner: timeout then immediate resume keeps resume_count when the version fails', { timeout: 30000 }, () => withDaemon(async (ctx) => {
+  const id = await resumeWhileProbeHeld(ctx, { timeoutSec: 2, leaveRunning: false, release: 'fail' });
+  const blocked = await waitUntil(() => {
+    const task = ctx.readTask(id);
+    return task.status === 'blocked' && task.env_cause === 'claude_version' && task.resume_count === 1 ? task : null;
+  });
+  assert.equal(blocked.resume_answer, ROUND2_ANSWER);
+  assert.equal(fs.existsSync(path.join(ctx.dir, 'runs')), false);
+}));
+
+test('launch owner: leaving running then immediate resume uses the new prompt when the version passes', { timeout: 30000 }, () => withDaemon(async (ctx) => {
+  const id = await resumeWhileProbeHeld(ctx, { timeoutSec: 30, leaveRunning: true, release: 'ok' });
+  const done = await waitUntil(() => {
+    const task = ctx.readTask(id);
+    return task.status === 'done' && task.resume_count === 1 ? task : null;
+  });
+  assert.equal(done.resume_answer, ROUND2_ANSWER);
+  assert.equal(fs.readFileSync(path.join(ctx.dir, 'runs'), 'utf8'), 'x');
+  assert.match(fs.readFileSync(path.join(ctx.dir, 'prompt'), 'utf8'), /ROUND2-ANSWER/);
+}));
+
+test('launch owner: leaving running then immediate resume keeps resume_count when the version fails', { timeout: 30000 }, () => withDaemon(async (ctx) => {
+  const id = await resumeWhileProbeHeld(ctx, { timeoutSec: 30, leaveRunning: true, release: 'fail' });
+  const blocked = await waitUntil(() => {
+    const task = ctx.readTask(id);
+    return task.status === 'blocked' && task.env_cause === 'claude_version' && task.resume_count === 1 ? task : null;
+  });
+  assert.equal(blocked.resume_answer, ROUND2_ANSWER);
+  assert.equal(fs.existsSync(path.join(ctx.dir, 'runs')), false);
+}));
+
+test('launch owner: leaving running with the version probe still hanging is not rewritten as timed out', { timeout: 30000 }, () => withDaemon(async ({ port, put, dir, readTask }) => {
+  put('version-mode', 'hang');
+  const created = await request(port, 'POST', '/api/tasks', { title: 't', instruction: 'i', timeout_sec: 2 });
+  assert.equal(created.status, 201);
+  const id = created.body.id;
+  await waitUntil(() => readTask(id).status === 'running' && fs.existsSync(path.join(dir, 'probe.pid')));
+  const task = readTask(id);
+  task.status = 'failed';
+  task.error = 'cancelled';
+  fs.writeFileSync(path.join(ROOT, 'data', 'tasks', `${id}.json`), JSON.stringify(task));
+  const deadline = Date.now() + 3000;
+  while (Date.now() < deadline) {
+    const current = readTask(id);
+    assert.equal(current.status, 'failed');
+    assert.equal(current.error, 'cancelled');
+    assert.equal(current.blocked_reason, undefined);
+    await sleep(50);
+  }
   assert.equal(fs.existsSync(path.join(dir, 'runs')), false);
 }));
