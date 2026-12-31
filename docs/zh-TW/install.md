@@ -312,9 +312,14 @@ MOCK_WORKER=0
 ENABLE_REAL_CLAUDE_WORKER=1
 CLAUDE_CMD=claude
 CLAUDE_BYPASS_APPROVALS=
+AIWFF_CLAUDE_ALLOWED_TOOLS=Write
 ```
 
 `MOCK_WORKER=1` 會強制走 mock；要跑真 worker，請把它設成 `0` 或留空。`CLAUDE_BYPASS_APPROVALS` 預設留空，代表不加 `--dangerously-skip-permissions`。
+
+`AIWFF_CLAUDE_ALLOWED_TOOLS=Write` 會在真 Claude worker 的參數加上 `--allowedTools Write`。這裡放行的是 Claude 的 **Write** 工具：worker 可以新增或覆寫檔案，結果檔才寫得出來。它**不會**放行 `Bash` 或 `PowerShell`（這兩個仍被 `--disallowedTools` 擋著），也不會打開 `--dangerously-skip-permissions`。沒設 `AIWFF_CLAUDE_ALLOWED_TOOLS` 時，預設改成 `acceptEdits`，會自動接受改檔。程式再把結果檔搬到 `data/artifacts/`。
+
+真 worker 還會帶 `--settings`，指向專案裡的 `.aiwff/claude-boundary.json`（不進版控）。內容是 `permissions.blockWritesOutsideWorkingDirectories`。這道擋的是寫到該任務工作資料夾和 `--add-dir` 的 `data/artifacts` 以外的 Write、Edit、NotebookEdit。擋不住一般命令、MCP、hook。`Bash` 和 `PowerShell` 仍在拒絕清單。Claude Code 低於 2.1.317，或 `claude --version` 讀不到，真 worker 不啟動，終端會印出要先升級。把允許工具從 `Write` 改成 `Write(*)` 不是這道牆。
 
 #### 3.3.3 重開 runtime
 
@@ -326,7 +331,7 @@ npm run web
 
 HUD 的「模式」會變成 `claude（真實 worker）`。真 worker 產出的最後一行應符合 `CLAUDE.md` 契約，寫成 `DONE: ...`。
 
-如果 Claude CLI 跳出核可提示，這是正常安全設計；逐次確認，或先回到 `MOCK_WORKER=1` 用免費 mock 模式驗流程。
+worker 在背景跑，不會跳出核可視窗。上面的 `AIWFF_CLAUDE_ALLOWED_TOOLS=Write` 是明確放行 Write 的寫法。沒設 `AIWFF_CLAUDE_ALLOWED_TOOLS` 時，預設改成 `acceptEdits`，會自動接受改檔。沒寫出結果檔時任務會失敗，原因是 `no artifact produced`；可以先回到 `MOCK_WORKER=1` 用免費 mock 模式驗流程。
 
 接著做 3.4 的完成測試。
 

@@ -1,3 +1,4 @@
+require('./helpers/sandbox').enter();
 // WebUI 任務面板：worker 進度 tail 裡的 `BLOCKED:` 行要抬成唯讀卡片，其餘情況不出卡片。
 // 任務 blocked、blocked_reason=question 時改成回答卡：問題（用 textContent 填）、輸入框、「送出回答並續跑」按鈕。
 // 只把 webui.html 裡相關的函式（加上 escapeHtml / fmtDate）抽進 node:vm，不起 server。

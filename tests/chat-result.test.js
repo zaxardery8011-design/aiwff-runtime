@@ -1,3 +1,4 @@
+require('./helpers/sandbox').enter();
 // GET /api/tasks/:id/result（對話分頁顯示回答）測試。
 // 在同一個 process 內起 runtime server（不 spawn daemon），每個測試結束自己 close；
 // 自己種的 data/tasks、data/artifacts 檔案在 after 裡清掉。

@@ -1,13 +1,16 @@
 const http = require('http');
 const https = require('https');
+const net = require('net');
 const fs = require('fs');
 const path = require('path');
-const { spawn } = require('child_process');
+const { spawn, spawnSync } = require('child_process');
 const crypto = require('crypto');
 const os = require('os');
 const { route: routeConversationMessage, normalizeMode: normalizeChatMode } = require('./chat-router');
 const conversationStore = require('./conversation-store');
 const botRegistry = require('./bots');
+const claudeSettings = require('./claude-settings');
+const { removeOwnedTempDir } = require('../scripts/owned-temp');
 
 const ROOT_DIR = path.resolve(__dirname, '..');
 loadDotEnv();
@@ -180,9 +183,42 @@ function isSafeTaskId(taskId) {
   return /^[A-Za-z0-9._-]+$/.test(taskId);
 }
 
-function readJsonFile(filePath) {
+function pauseBriefly(ms) {
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  } catch (_) {
+    const end = Date.now() + ms;
+    while (Date.now() < end) {
+      // Atomics 不可用時才空轉；只發生在失敗後的短暫重試。
+    }
+  }
+}
+
+function isTransientJsonRead(error) {
+  if (!error) return false;
+  if (error.name === 'SyntaxError') return true;
+  const code = error.code;
+  return code === 'EBUSY' || code === 'EPERM' || code === 'EACCES' || code === 'ENOENT'
+    || code === 'UNKNOWN' || code === 'EAGAIN' || code === 'EBADF';
+}
+
+function readJsonFile(filePath, options) {
   // 記事本 / PowerShell 5.1 存的 UTF-8 常帶 BOM，JSON.parse 不吃開頭的 U+FEFF。
-  return JSON.parse(fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, ''));
+  // 換檔或直寫進行中會讀到半截。短暫重試；仍壞就丟原本的錯誤，不改成 {} 或空字串。
+  // 清單一檔只讀一次：永久壞檔若沿用 8 次，整份清單會被每檔拖住。
+  const attempts = options && Number.isInteger(options.attempts) ? options.attempts : 8;
+  let lastError = null;
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    try {
+      const raw = fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '');
+      return JSON.parse(raw);
+    } catch (error) {
+      lastError = error;
+      if (attempt === attempts - 1 || !isTransientJsonRead(error)) throw error;
+      pauseBriefly(40);
+    }
+  }
+  throw lastError;
 }
 
 // signalIfMissing：記憶檔（facts.md / preferences.md）不在時 worker 照跑，但要留一筆
@@ -210,15 +246,25 @@ function memoryFilesStatus(memoryDir = MEMORY_DIR) {
 // 直寫目標檔的話，程序在寫到一半被砍（worker timeout kill、當機、Windows 關機）
 // 會留下截斷的 JSON，下一次 readJsonFile 直接 parse 失敗，該 task 狀態就此救不回。
 // 改成 同目錄 temp → rename 原子換檔：rename 之前目標檔一直是上一份完整內容。
-// rename 在目標被別的程序開著時（Windows 常見）可能 EPERM/EBUSY，這時退回直寫，
-// 最差也只是回到原本的行為，不會比修之前差。
+// rename 在目標被別的程序開著時（Windows 常見）可能 EPERM/EBUSY。先短暫重試，
+// 仍失敗才退回直寫。最差也只是回到原本的行為，不會比修之前差。
 // 字串值裡的孤立代理字元先換成 U+FFFD（原因見 conversation-store.toWellFormedText），存檔讀回仍是嚴格合法的 JSON。
 function writeJsonFile(filePath, value) {
   const text = `${JSON.stringify(value, (_key, v) => conversationStore.toWellFormedText(v), 2)}\n`;
   const tmpPath = `${filePath}.tmp-${process.pid}`;
   try {
     fs.writeFileSync(tmpPath, text);
-    fs.renameSync(tmpPath, filePath);
+    let lastError = null;
+    for (let attempt = 0; attempt < 6; attempt += 1) {
+      try {
+        fs.renameSync(tmpPath, filePath);
+        return;
+      } catch (error) {
+        lastError = error;
+        if (attempt < 5) pauseBriefly(20);
+      }
+    }
+    throw lastError;
   } catch (error) {
     try {
       fs.unlinkSync(tmpPath);
@@ -361,6 +407,8 @@ function readTaskSafely(taskId, context) {
 // row（null／陣列／字串——舊版格式、或別的工具塞進來的檔）。這種 row 會一路流到
 // 下面的 sort，String(b.created_at) 對 null 直接 TypeError，一筆未知型別就讓
 // GET /api/tasks 與 webui 首頁整條凍結。改成跳該筆、留一個同形的佔位 row。
+// 畫面、事件、health 預設一檔只讀一次。啟動清掃與找待答任務傳 8 次：讀失敗一次
+// 會漏收 running，或把正在等回答的任務看成不存在。重試仍失敗就留佔位 row，不外拋。
 function isTaskRow(value) {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 }
@@ -383,15 +431,16 @@ function unreadableTaskRow(name, reason) {
   };
 }
 
-function listTasks() {
+function listTasks(options) {
   ensureDirectories();
+  const attempts = options && Number.isInteger(options.attempts) ? options.attempts : 1;
   return fs
     .readdirSync(TASKS_DIR)
     .filter((name) => name.endsWith('.json') && !name.endsWith('.progress.json'))
     .map((name) => {
       let row;
       try {
-        row = readJsonFile(path.join(TASKS_DIR, name));
+        row = readJsonFile(path.join(TASKS_DIR, name), { attempts });
       } catch (error) {
         return unreadableTaskRow(name, error.message);
       }
@@ -714,7 +763,7 @@ function collectInboxEvents() {
     .filter((name) => name.endsWith('.json'))
     .map((name) => {
       try {
-        const event = readJsonFile(path.join(INBOX_DIR, name));
+        const event = readJsonFile(path.join(INBOX_DIR, name), { attempts: 1 });
         return { ...event, file: name };
       } catch (error) {
         return {
@@ -1225,6 +1274,56 @@ function artifactResultRef(taskId) {
   return path.relative(ROOT_DIR, artifactResultPath(taskId)).replaceAll(path.sep, '/');
 }
 
+function workspaceResultFile(taskId) {
+  return path.join(taskWorkspacePath(taskId), `${taskId}.result.md`);
+}
+
+// 續跑前把工作資料夾裡上一棒的半成品先送進成果區，讓既有的「改名放到旁邊」接得住。
+// 成果區已經有檔時，工作資料夾那份不能留著：下一棒若安靜結束，會被誤判成做完。
+function parkWorkspaceResult(taskId) {
+  const from = workspaceResultFile(taskId);
+  let stat = null;
+  try {
+    stat = fs.lstatSync(from);
+  } catch (error) {
+    if (error.code === 'ENOENT') return;
+    throw error;
+  }
+  if (!stat.isFile() || stat.isSymbolicLink()) return;
+  const to = artifactResultPath(taskId);
+  if (!fs.existsSync(to)) {
+    fs.mkdirSync(path.dirname(to), { recursive: true });
+    fs.renameSync(from, to);
+    return;
+  }
+  fs.rmSync(from, { force: true });
+}
+
+// 真 Claude 在工作資料夾裡寫得出檔；成果先落在 cwd，這裡搬進 data/artifacts。
+// 連結或已經在成果區的檔不動。搬失敗就當沒有成果，讓任務走原本的失敗路徑。
+function workspaceResultAdopted(taskId) {
+  const from = workspaceResultFile(taskId);
+  const to = artifactResultPath(taskId);
+  try {
+    if (!fs.existsSync(to)) {
+      let stat = null;
+      try {
+        stat = fs.lstatSync(from);
+      } catch (error) {
+        if (error.code !== 'ENOENT') throw error;
+      }
+      if (stat && stat.isFile() && !stat.isSymbolicLink()) {
+        fs.mkdirSync(path.dirname(to), { recursive: true });
+        fs.renameSync(from, to);
+      }
+    }
+  } catch (error) {
+    logStderr('adopt workspace result', error.message);
+    return false;
+  }
+  return fs.existsSync(to);
+}
+
 // 讀取任務產出給 WebUI 對話分頁顯示。task id 必須是 UUID（createTask 用 crypto.randomUUID）；
 // 路徑只由程式組出 data/artifacts/<id>.result.md 或 .result.json，不接受使用者給的路徑。
 const TASK_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -1455,7 +1554,7 @@ function classifyTimeout(phase, idleSec, timeoutSec) {
   return idleSec >= threshold ? 'stalled' : 'slow';
 }
 
-function markTaskBlockedByTimeout(taskId, fallbackTask, phaseTracker) {
+function markTaskBlockedByTimeout(taskId, fallbackTask, phaseTracker, stopNote) {
   // 這裡是「worker 被砍」那條路：從 setTimeout 進來，一拋就沒人接，
   // 連 blocked_reason=timeout 這張收據都不會產生。讀不動就退回 fallbackTask。
   const currentTask = readTaskSafely(taskId, 'worker timeout kill') || fallbackTask;
@@ -1472,7 +1571,8 @@ function markTaskBlockedByTimeout(taskId, fallbackTask, phaseTracker) {
   const idleDetail = kind === 'unknown' ? '' : `, idle ${idleSec}s`;
   const timeline = formatPhaseSpans(phaseSpans);
   const timelineDetail = timeline ? `, timeline ${timeline}` : '';
-  const timeoutText = `Worker timed out after ${timeoutSec} seconds (kind=${kind}, phase=${phase}${stuckDetail}${idleDetail}${timelineDetail})`;
+  const stopDetail = stopNote ? `; ${stopNote}` : '';
+  const timeoutText = `Worker timed out after ${timeoutSec} seconds (kind=${kind}, phase=${phase}${stuckDetail}${idleDetail}${timelineDetail})${stopDetail}`;
   appendProgressText(taskId, timeoutText);
   // blocked_reason 維持 'timeout'（收件匣摘要與既有契約照舊），phase / kind 走新欄位另外具名。
   // stuck 秒數量不到時整個欄位不寫：task.schema.json 的 integer 欄位不收 null，
@@ -1725,7 +1825,7 @@ ${preferences}
 
 ${buildCheckpointPromptSection(task)}
 
-結果請寫到: ${artifactResultPath(task.id)}
+結果請寫到: ${path.join(taskWorkspacePath(task.id), `${task.id}.result.md`)}
 最後一行必須寫: DONE: <一句話說你完成了什麼>
 ${askQuestions ? QUESTION_PROMPT_SECTION : ''}`;
 }
@@ -1849,6 +1949,7 @@ function previousArtifactPath(taskId, prevSuffix = '.result.prev.md') {
 }
 
 function setAsidePreviousArtifacts(taskId) {
+  parkWorkspaceResult(taskId);
   const moved = [];
   for (const [suffix, prevSuffix] of PREVIOUS_ARTIFACT_SUFFIXES) {
     const current = path.join(ARTIFACTS_DIR, `${taskId}${suffix}`);
@@ -2035,12 +2136,94 @@ function shouldUseDangerousClaudeBypass() {
   return envFlag('CLAUDE_BYPASS_APPROVALS') && envFlag('AIWFF_ALLOW_DANGEROUS_CLAUDE_BYPASS');
 }
 
+const CLAUDE_BOUNDARY_MIN = [2, 1, 317];
+const CLAUDE_BOUNDARY_SETTINGS = path.join(ROOT_DIR, '.aiwff', 'claude-boundary.json');
+const claudeVersionCache = new Map();
+
+function parseClaudeVersion(text) {
+  const match = String(text || '').match(/(\d+)\.(\d+)\.(\d+)/);
+  if (!match) return null;
+  return [Number(match[1]), Number(match[2]), Number(match[3])];
+}
+
+function claudeVersionAllowsBoundary(version) {
+  if (!version) return false;
+  for (let index = 0; index < CLAUDE_BOUNDARY_MIN.length; index += 1) {
+    const got = version[index] || 0;
+    const need = CLAUDE_BOUNDARY_MIN[index];
+    if (got !== need) return got > need;
+  }
+  return true;
+}
+
+function ensureClaudeBoundarySettings() {
+  const body = `${JSON.stringify({ permissions: { blockWritesOutsideWorkingDirectories: true } }, null, 2)}\n`;
+  fs.mkdirSync(path.dirname(CLAUDE_BOUNDARY_SETTINGS), { recursive: true });
+  const current = fs.existsSync(CLAUDE_BOUNDARY_SETTINGS) ? fs.readFileSync(CLAUDE_BOUNDARY_SETTINGS, 'utf8') : '';
+  if (current !== body) {
+    fs.writeFileSync(CLAUDE_BOUNDARY_SETTINGS, body, { encoding: 'utf8', mode: 0o600 });
+  }
+  return CLAUDE_BOUNDARY_SETTINGS;
+}
+
+function readClaudeVersionText(cmd) {
+  const timeout = 20000;
+  if (process.platform === 'win32') {
+    const commandLine = [quoteWindowsCommand(cmd), quoteWindowsCommand('--version')].join(' ');
+    return spawnSync(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', commandLine], {
+      encoding: 'utf8',
+      timeout,
+      windowsHide: true,
+    });
+  }
+  return spawnSync(cmd, ['--version'], { encoding: 'utf8', timeout, windowsHide: true });
+}
+
+function inspectClaudeVersion(cmd) {
+  if (claudeVersionCache.has(cmd)) return claudeVersionCache.get(cmd);
+  let result;
+  try {
+    const ran = readClaudeVersionText(cmd);
+    const version = parseClaudeVersion(`${ran.stdout || ''}\n${ran.stderr || ''}`);
+    if (ran.error || ran.status !== 0 || !version) {
+      const code = ran.error ? (ran.error.code || ran.error.message) : ran.status;
+      result = {
+        ok: false,
+        version,
+        message: `不開啟真 worker：讀不到 claude --version（結束碼 ${code}）。需要 Claude Code 2.1.317 或更新，才擋得住工作資料夾以外的寫入。`,
+      };
+    } else if (!claudeVersionAllowsBoundary(version)) {
+      result = {
+        ok: false,
+        version,
+        message: `不開啟真 worker：Claude Code 版本是 ${version.join('.')}，需要 2.1.317 或更新，才擋得住工作資料夾以外的寫入。請先升級 Claude Code。`,
+      };
+    } else {
+      result = { ok: true, version, message: '' };
+    }
+  } catch (error) {
+    result = {
+      ok: false,
+      version: null,
+      message: `不開啟真 worker：讀不到 claude --version（${error && error.code ? error.code : 'error'}）。需要 Claude Code 2.1.317 或更新。`,
+    };
+  }
+  claudeVersionCache.set(cmd, result);
+  return result;
+}
+
 function appendClaudeBoundaryArgs(args) {
-  args.push('--add-dir', ARTIFACTS_DIR);
+  // 設定檔放在工作資料夾與 data/artifacts 外面，worker 的 Write/Edit 碰不到。
+  args.push('--settings', ensureClaudeBoundarySettings());
+  args.push('--add-dir', ARTIFACTS_DIR, ...claudeSettings.sourceArgs());
 
   const allowedTools = String(process.env.AIWFF_CLAUDE_ALLOWED_TOOLS || '').trim();
   if (allowedTools) {
+    // 使用者點名的工具直接放行。Write 就是結果檔要的那個工具。
     args.push('--allowedTools', allowedTools);
+  } else if (!shouldUseDangerousClaudeBypass()) {
+    // 沒有另外點名時，接受任務工作資料夾裡的寫入，結果檔才寫得出來。
+    args.push('--permission-mode', 'acceptEdits');
   }
 
   const disallowedTools = String(process.env.AIWFF_CLAUDE_DISALLOWED_TOOLS || DEFAULT_CLAUDE_DISALLOWED_TOOLS).trim();
@@ -2050,10 +2233,18 @@ function appendClaudeBoundaryArgs(args) {
 }
 
 function spawnClaudeProcess(claudeCmd, args, optionsOverride = {}) {
+  if (process.platform === 'win32') {
+    void ensureWinKillTree();
+  }
   const options = {
     cwd: optionsOverride.cwd || ROOT_DIR,
     stdio: ['pipe', 'pipe', 'pipe'],
-    env: buildWorkerEnv(),
+    // 聊天、Telegram、任務都走這裡：不讀自動記憶。登入用的變數另外帶，其餘全域設定不進環境。
+    env: {
+      ...buildWorkerEnv(),
+      ...claudeSettings.loginEnv(),
+      CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1',
+    },
   };
   if (process.platform !== 'win32') {
     return spawn(claudeCmd, args, options);
@@ -2066,7 +2257,12 @@ function spawnClaudeProcess(claudeCmd, args, optionsOverride = {}) {
   });
 }
 
-function spawnClaudeWorker(task, attempt = 1) {
+async function spawnClaudeWorker(task, attempt = 1) {
+  try {
+    if (process.platform === 'win32') await ensureWinKillTree();
+  } catch (error) {
+    logStderr('win-kill-tree warmup failed', error);
+  }
   ensureDirectories();
   const claudeCmd = process.env.CLAUDE_CMD || 'claude';
   const fullPrompt = buildClaudePrompt(task);
@@ -2092,9 +2288,20 @@ function spawnClaudeWorker(task, attempt = 1) {
     settleEnvFailure(runningTask, `worker command not found: ${claudeCmd}`, envFailureOf('missing_tool'), attempt);
     return;
   }
+  const versionGate = inspectClaudeVersion(claudeCmd);
+  if (!versionGate.ok) {
+    logStderr('claude version refused', versionGate.message);
+    settleEnvFailure(runningTask, versionGate.message, {
+      cause: 'claude_version',
+      retryable: false,
+      hint: versionGate.message,
+    }, attempt);
+    return;
+  }
   const phaseTracker = createWorkerPhaseTracker('spawn');
   appendProgressText(task.id, `Claude spawn args=${JSON.stringify(args)} cwd=${workerCwd}`);
   const child = spawnClaudeProcess(claudeCmd, args, { cwd: workerCwd });
+  rememberWinIdentity(child);
   trackWorker(task.id, child);
   let spawnError = null;
   let stderr = '';
@@ -2102,12 +2309,11 @@ function spawnClaudeWorker(task, attempt = 1) {
   let timedOut = false;
   const timer = setTimeout(() => {
     timedOut = true;
-    const blockedTask = markTaskBlockedByTimeout(task.id, runningTask, phaseTracker);
-    if (blockedTask) {
-      onTaskSettled(blockedTask);
-    }
-    // Windows 上 child 是包在外面的 cmd.exe，只殺它的話真正的 worker 會留下來繼續寫同一個 workspace。
-    killProcessTree(child);
+    // 先停整棵行程再記帳。慢的 taskkill 會讓下一個 1.2 秒步驟在空檔寫進 checkpoint。
+    // 身分綁定逾時會丟錯；這裡接住，帳照樣記逾時，停不掉就寫明，狀態離開 running。
+    settleWorkerTimeout(child, task.id, runningTask, phaseTracker).catch((error) => {
+      logStderr('timeout settle failed', error);
+    });
   }, timeoutMs);
 
   pipeStdoutProgress(task.id, child.stdout);
@@ -2153,7 +2359,7 @@ function spawnClaudeWorker(task, attempt = 1) {
       // 兩邊都空就明講「兩條管道都沒輸出」，別讓帳上只剩一個數字。
       const tail = stderr.trim().slice(-1000) || stdout.trim().slice(-1000);
       failureReason = `Claude exited with ${exitReason}: ${tail || 'no stderr or stdout output'}`;
-    } else if (!fs.existsSync(artifactResultPath(task.id))) {
+    } else if (!workspaceResultAdopted(task.id)) {
       // worker 問問題：不算失敗、不重試，停成 blocked 等人回答。
       const question = workerQuestionFromStdout(stdout);
       if (question) {
@@ -2290,7 +2496,8 @@ function isPidAlive(pid) {
 // 回傳上一棒還活著的 pid；沒有就回 null。
 function liveWorkerPid(taskId) {
   const child = liveWorkers.get(taskId);
-  if (child) {
+  // close 還沒送到時，已退出的行程不能再擋住續跑。
+  if (child && child.exitCode == null && child.signalCode == null && isPidAlive(child.pid)) {
     return child.pid;
   }
   let raw;
@@ -2306,20 +2513,498 @@ function liveWorkerPid(taskId) {
   return isPidAlive(pid) ? pid : null;
 }
 
-// child.kill() 在 Windows 只殺最上層行程，agy 生出的子行程會變孤兒；逾時要殺整棵樹。
-function killProcessTree(child) {
-  if (!child || !child.pid) {
-    return;
-  }
-  if (process.platform === 'win32') {
-    const killer = spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
-    killer.on('error', () => child.kill());
-    return;
-  }
-  child.kill();
+// child.kill() 在 Windows 只殺最上層行程。cmd.exe 包住的 node 會繼續寫檔，
+// 而每次重新啟動 taskkill 或小程式常要一秒以上，2 秒逾時擋不住下一個 1.2 秒步驟。
+// 小程式在 worker 啟動前就常駐。啟動當下綁住行程的建立時間，殺之前再核對；對不上就不殺。
+const WIN_KILL_SOURCE = path.join(ROOT_DIR, 'scripts', 'win-kill-tree.cs');
+let winKillSocket = null;
+let winKillFailed = false;
+let winKillReason = '';
+let winKillStart = null;
+let winKillServer = null;
+let pipeChain = Promise.resolve();
+
+function findCsc() {
+  const windir = process.env.WINDIR || process.env.SystemRoot || 'C:\\Windows';
+  const candidates = [
+    path.join(windir, 'Microsoft.NET', 'Framework64', 'v4.0.30319', 'csc.exe'),
+    path.join(windir, 'Microsoft.NET', 'Framework', 'v4.0.30319', 'csc.exe'),
+  ];
+  return candidates.find((candidate) => {
+    try {
+      return fs.existsSync(candidate);
+    } catch (_) {
+      return false;
+    }
+  }) || null;
 }
 
-function spawnAgyWorker(task, attempt = 1) {
+// fs.read 在 Windows 命名管道上會卡住主執行緒，期限計時器也就不會響。
+// 改走 net.Socket 的 data 事件，主迴圈不用停下來等。
+function readPipeLine(socket, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    let text = '';
+    let settled = false;
+    const finish = (error, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      socket.off('data', onData);
+      socket.off('error', onError);
+      socket.off('end', onEnd);
+      if (error) reject(error);
+      else resolve(value);
+    };
+    const onData = (chunk) => {
+      text += chunk.toString('utf8');
+      if (text.includes('\n') || text.length >= 1024) finish(null, text);
+    };
+    const onError = (error) => finish(error);
+    const onEnd = () => finish(null, text);
+    const timer = setTimeout(() => {
+      finish(new Error('pipe read deadline'));
+      // 晚到的那一行若留在這條 socket 上，下一個指令的 read 會把它當成自己的回覆。
+      socket.on('error', () => {});
+      try { socket.destroy(); } catch (_) {}
+    }, timeoutMs);
+    socket.on('data', onData);
+    socket.on('error', onError);
+    socket.on('end', onEnd);
+  });
+}
+
+function writePipeLine(socket, line) {
+  return new Promise((resolve, reject) => {
+    socket.write(line, (error) => (error ? reject(error) : resolve()));
+  });
+}
+
+function dropWinKillPipe() {
+  const socket = winKillSocket;
+  winKillSocket = null;
+  winKillStart = null;
+  if (socket) {
+    try { socket.destroy(); } catch (_) {}
+  }
+  if (winKillServer && winKillServer.exitCode == null) {
+    try { winKillServer.kill(); } catch (_) {}
+  }
+  winKillServer = null;
+}
+
+function ensureWinKillTree() {
+  if (process.platform !== 'win32') return Promise.resolve(0);
+  if (winKillSocket) return Promise.resolve(winKillSocket);
+  if (winKillFailed) return Promise.resolve(0);
+  if (!winKillStart) winKillStart = openWinKillTree();
+  return winKillStart;
+}
+
+async function openWinKillTree() {
+  try {
+    const source = fs.readFileSync(WIN_KILL_SOURCE);
+    const hash = crypto.createHash('sha256').update(source).digest('hex').slice(0, 16);
+    const dir = path.join(os.tmpdir(), 'aiwff-win-kill-tree', hash);
+    const exe = path.join(dir, 'WinKillTree.exe');
+    if (!fs.existsSync(exe)) {
+      const csc = findCsc();
+      if (!csc) {
+        winKillFailed = true;
+        winKillReason = 'no-csc';
+        logStderr('win-kill-tree path=taskkill', 'reason=no-csc');
+        return 0;
+      }
+      fs.mkdirSync(dir, { recursive: true });
+      const sourcePath = path.join(dir, 'win-kill-tree.cs');
+      fs.writeFileSync(sourcePath, source);
+      const compiled = spawnSync(csc, ['/nologo', '/optimize+', '/r:System.Core.dll', '/target:exe', `/out:${exe}`, sourcePath], {
+        windowsHide: true,
+        stdio: 'ignore',
+        timeout: 60000,
+      });
+      if (compiled.status !== 0 || !fs.existsSync(exe)) {
+        logStderr('win-kill-tree compile failed', `status=${compiled.status}`);
+        winKillFailed = true;
+        winKillReason = 'compile';
+        return 0;
+      }
+    }
+    const pipeName = `aiwff-win-kill-${process.pid}-${Date.now()}`;
+    const server = spawn(exe, ['serve', pipeName], { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    winKillServer = server;
+    // 測試行程沒有別的 handle 時，這個常駐小程式不該把 node 掛住。
+    server.unref();
+    if (server.stdout) server.stdout.unref();
+    server.stderr.on('data', (chunk) => {
+      const text = chunk.toString().trim();
+      if (text) logStderr('win-kill-tree helper', text);
+    });
+    if (server.stderr) server.stderr.unref();
+    const pipePath = `\\\\.\\pipe\\${pipeName}`;
+    const deadline = Date.now() + 8000;
+    let socket = null;
+    let lastError = null;
+    while (!socket && Date.now() < deadline && server.exitCode === null) {
+      try {
+        socket = await new Promise((resolve, reject) => {
+          const client = net.connect(pipePath);
+          const timer = setTimeout(() => {
+            client.destroy();
+            reject(new Error('pipe connect deadline'));
+          }, 300);
+          client.once('connect', () => {
+            clearTimeout(timer);
+            resolve(client);
+          });
+          client.once('error', (error) => {
+            clearTimeout(timer);
+            client.destroy();
+            reject(error);
+          });
+        });
+      } catch (error) {
+        lastError = error;
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+    }
+    if (!socket) {
+      logStderr('win-kill-tree pipe failed', lastError || 'server exited');
+      winKillFailed = true;
+      winKillReason = 'pipe';
+      return 0;
+    }
+    let ready = '';
+    try {
+      ready = await readPipeLine(socket, 1000);
+    } catch (error) {
+      logStderr('win-kill-tree pipe not ready', error.message);
+      try { socket.destroy(); } catch (_) {}
+      winKillFailed = true;
+      winKillReason = 'pipe-deadline';
+      return 0;
+    }
+    if (ready.indexOf('ready') !== 0) {
+      logStderr('win-kill-tree pipe not ready', ready);
+      try { socket.destroy(); } catch (_) {}
+      winKillFailed = true;
+      winKillReason = 'protocol';
+      return 0;
+    }
+    winKillSocket = socket;
+    socket.unref();
+    winKillReason = '';
+    return socket;
+  } catch (error) {
+    logStderr('win-kill-tree unavailable', error);
+    winKillFailed = true;
+    winKillReason = 'unavailable';
+    return 0;
+  }
+}
+
+function withWinKillPipe(fn) {
+  const run = pipeChain.then(() => ensureWinKillTree()).then((fd) => fn(fd));
+  pipeChain = run.then(() => {}, () => {});
+  return run;
+}
+
+process.on('exit', () => {
+  if (!winKillSocket) return;
+  try { winKillSocket.destroy(); } catch (_) {}
+});
+
+function rememberWinIdentity(child) {
+  if (!child || process.platform !== 'win32') return;
+  child.aiwffIdentity = bindWinIdentity(child.pid);
+}
+
+function bindWinIdentity(pid) {
+  if (process.platform !== 'win32' || !pid) return Promise.resolve(null);
+  return withWinKillPipe(async (socket) => {
+    if (!socket) return null;
+    const pending = readPipeLine(socket, 1000);
+    try {
+      await writePipeLine(socket, `bind ${pid}\n`);
+      const line = (await pending).trim();
+      const match = /^bound (\d+)$/.exec(line);
+      if (!match) {
+        logStderr('win-kill-tree identity unbound', `pid=${pid} reply=${line}`);
+        return null;
+      }
+      return match[1];
+    } catch (error) {
+      pending.catch(() => {});
+      logStderr('win-kill-tree identity unbound', `pid=${pid} ${error.message}`);
+      if (String(error && error.message || '').includes('deadline')) {
+        winKillReason = 'pipe-deadline';
+      }
+      // readPipeLine 逾時已關掉 socket。這裡再拆掉共用管道，下一個指令會重開，讀不到這次回覆。
+      dropWinKillPipe();
+      return null;
+    }
+  });
+}
+
+function taskkillFallback(child, reason) {
+  const record = `win-kill-tree path=taskkill reason=${reason}`;
+  logStderr('win-kill-tree path=taskkill', `reason=${reason}`);
+  return new Promise((resolve) => {
+    let killer;
+    try {
+      killer = spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
+    } catch (error) {
+      try { child.kill(); } catch (_) {}
+      resolve({ path: 'taskkill', record: `${record} spawn-failed` });
+      return;
+    }
+    const timer = setTimeout(() => {
+      try { killer.kill(); } catch (_) {}
+      try { child.kill(); } catch (_) {}
+      resolve({ path: 'taskkill', record: `${record} timeout` });
+    }, 15000);
+    const done = () => {
+      clearTimeout(timer);
+      resolve({ path: 'taskkill', record });
+    };
+    killer.on('error', () => {
+      try { child.kill(); } catch (_) {}
+      done();
+    });
+    killer.on('close', done);
+  });
+}
+
+async function killProcessTree(child) {
+  if (!child || !child.pid) {
+    return { path: 'none', record: 'win-kill-tree path=none reason=no-pid' };
+  }
+  if (process.platform !== 'win32') {
+    try { child.kill(); } catch (_) {}
+    const record = `win-kill-tree path=signal pid=${child.pid}`;
+    logStderr('win-kill-tree path=signal', `pid=${child.pid}`);
+    return { path: 'signal', record };
+  }
+  let creation = null;
+  let identityFault = null;
+  try {
+    creation = child.aiwffIdentity ? await child.aiwffIdentity : await bindWinIdentity(child.pid);
+  } catch (error) {
+    identityFault = error;
+    logStderr('win-kill-tree identity unbound', error && error.message ? error.message : error);
+    // 拒絕的那個 promise 若是綁定逾時，晚到的回覆還在舊管道上。拆掉，避免下一個指令讀走。
+    dropWinKillPipe();
+  }
+  if (!creation) {
+    if (!isPidAlive(child.pid)) {
+      const record = 'win-kill-tree path=none reason=already-exited';
+      logStderr('win-kill-tree path=none', 'reason=already-exited');
+      return { path: 'none', record };
+    }
+    let reason = winKillReason === 'no-csc' ? 'no-csc' : (winKillReason || 'unbound');
+    if (identityFault && String(identityFault.message || '').includes('deadline')) {
+      reason = 'pipe-deadline';
+    }
+    return taskkillFallback(child, reason);
+  }
+  return withWinKillPipe(async (socket) => {
+    if (!socket) return taskkillFallback(child, winKillReason === 'no-csc' ? 'no-csc' : (winKillReason || 'no-helper'));
+    const pending = readPipeLine(socket, 1000);
+    try {
+      await writePipeLine(socket, `kill ${child.pid} ${creation}\n`);
+    } catch (error) {
+      logStderr('win-kill-tree pipe kill failed', error.message);
+      dropWinKillPipe();
+      return taskkillFallback(child, 'pipe-deadline');
+    }
+    let line = '';
+    try {
+      line = (await pending).trim();
+    } catch (error) {
+      logStderr('win-kill-tree pipe kill failed', error.message);
+      dropWinKillPipe();
+      return taskkillFallback(child, 'pipe-deadline');
+    }
+    const record = `win-kill-tree path=helper ${line}`;
+    logStderr('win-kill-tree path=helper', line);
+    if (/reason=creation/.test(line)) {
+      return { path: 'helper', record };
+    }
+    const killed = Number((line.match(/^ok (\d+)/) || [])[1]);
+    if (line.indexOf('ok') === 0 && (killed > 0 || !isPidAlive(child.pid))) {
+      return { path: 'helper', record };
+    }
+    return taskkillFallback(child, 'helper-missed');
+  });
+}
+
+function settleWorkerTimeout(child, taskId, runningTask, phaseTracker) {
+  const apply = (result, error) => {
+    const stillAlive = Boolean(child && child.pid && isPidAlive(child.pid));
+    let stopNote = '';
+    if (error) {
+      stopNote = `停不掉：逾時後停行程失敗（${error.message}）`;
+    } else if (stillAlive) {
+      const record = result && result.record ? ` ${result.record}` : '';
+      stopNote = `停不掉：逾時後行程還在 pid=${child.pid}${record}`;
+    }
+    if (stopNote) {
+      logStderr('timeout kill', stopNote);
+    }
+    const blockedTask = markTaskBlockedByTimeout(taskId, runningTask, phaseTracker, stopNote);
+    if (blockedTask) {
+      onTaskSettled(blockedTask);
+    }
+    return blockedTask;
+  };
+  return killProcessTree(child).then(
+    (result) => apply(result, null),
+    (error) => {
+      try {
+        if (child && typeof child.kill === 'function') child.kill();
+      } catch (_) {}
+      return apply(null, error);
+    },
+  );
+}
+
+const AGY_RESULT_MOVE_ATTEMPTS = 6;
+const AGY_RESULT_MOVE_PAUSE_MS = 20;
+
+function agyRegularResultFile(filePath) {
+  try {
+    const stat = fs.lstatSync(filePath);
+    if (!stat.isFile() || stat.isSymbolicLink()) return null;
+    return stat;
+  } catch (error) {
+    if (error.code === 'ENOENT') return null;
+    throw error;
+  }
+}
+
+function renameWithBriefRetry(from, to) {
+  let lastError = null;
+  for (let tryIndex = 0; tryIndex < AGY_RESULT_MOVE_ATTEMPTS; tryIndex += 1) {
+    try {
+      fs.renameSync(from, to);
+      return null;
+    } catch (error) {
+      lastError = error;
+      if (tryIndex < AGY_RESULT_MOVE_ATTEMPTS - 1) pauseBriefly(AGY_RESULT_MOVE_PAUSE_MS);
+    }
+  }
+  return lastError;
+}
+
+function agyKeptResultPath(taskId, attempt, index) {
+  const suffix = index === 0 ? '' : `-${index}`;
+  return path.join(taskWorkspacePath(taskId), `${taskId}.result.kept-attempt-${attempt}${suffix}.md`);
+}
+
+// 重試前把上一棒留在成果路徑上的一般檔移進這次工作資料夾，改名後就不是這一棒的成果。不刪。
+function parkAgyLeftoverResult(taskId, attempt) {
+  fs.mkdirSync(taskWorkspacePath(taskId), { recursive: true });
+  const sources = [workspaceResultFile(taskId), artifactResultPath(taskId)];
+  const kept = [];
+  const errors = [];
+  let index = 0;
+  for (const from of sources) {
+    let stat = null;
+    try {
+      stat = agyRegularResultFile(from);
+    } catch (error) {
+      errors.push({ from, error });
+      continue;
+    }
+    if (!stat) continue;
+    let dest = null;
+    while (index <= 100) {
+      const candidate = agyKeptResultPath(taskId, attempt, index);
+      index += 1;
+      if (!fs.existsSync(candidate) && path.resolve(candidate) !== path.resolve(from)) {
+        dest = candidate;
+        break;
+      }
+    }
+    if (!dest) {
+      const error = new Error('too many kept agy result names');
+      error.code = 'EEXIST';
+      errors.push({ from, error });
+      continue;
+    }
+    const error = renameWithBriefRetry(from, dest);
+    if (error) errors.push({ from, error });
+    else kept.push(dest);
+  }
+  return { kept, errors };
+}
+
+// 這一棒有寫工作資料夾的成果檔，才搬進 data/artifacts。沒寫檔與搬失敗分開回。
+function adoptAgyWorkspaceResult(taskId) {
+  const from = workspaceResultFile(taskId);
+  const to = artifactResultPath(taskId);
+  let stat = null;
+  try {
+    stat = agyRegularResultFile(from);
+  } catch (error) {
+    return { wroteFile: true, moved: false, keptAt: from, error };
+  }
+  if (!stat) return { wroteFile: false, moved: false, keptAt: null, error: null };
+  try {
+    fs.mkdirSync(path.dirname(to), { recursive: true });
+  } catch (error) {
+    return { wroteFile: true, moved: false, keptAt: from, error };
+  }
+  const error = renameWithBriefRetry(from, to);
+  if (error) return { wroteFile: true, moved: false, keptAt: from, error };
+  return { wroteFile: true, moved: true, keptAt: to, error: null };
+}
+
+function agyMoveFailureReason(error, keptAt) {
+  const code = error && (error.code || error.message) ? (error.code || error.message) : 'unknown';
+  return `agy result file could not be moved into artifacts (${code}); full text remains at ${keptAt}`;
+}
+
+function failAgyBeforeSpawn(task, attempt, reason) {
+  appendProgressText(task.id, reason);
+  const failedTask = updateTaskStatus(task, 'failed', {
+    error: reason,
+    retry_count: Math.max(0, attempt - 1),
+  });
+  onTaskSettled(failedTask);
+}
+
+async function spawnAgyWorker(task, attempt = 1) {
+  try {
+    if (process.platform === 'win32') await ensureWinKillTree();
+  } catch (error) {
+    logStderr('win-kill-tree warmup failed', error);
+  }
+  if (attempt > 1) {
+    let parked = null;
+    try {
+      parked = parkAgyLeftoverResult(task.id, attempt - 1);
+    } catch (error) {
+      failAgyBeforeSpawn(
+        task,
+        attempt,
+        `agy could not set aside the previous result before retry (${error.code || error.message}); full text remains at ${workspaceResultFile(task.id)}`,
+      );
+      return;
+    }
+    if (parked.errors.length) {
+      const sample = parked.errors[0].error;
+      const where = parked.errors.map((item) => item.from).join('; ');
+      failAgyBeforeSpawn(
+        task,
+        attempt,
+        `agy could not set aside the previous result before retry (${sample && (sample.code || sample.message) || 'unknown'}); full text remains at ${where}`,
+      );
+      return;
+    }
+    for (const kept of parked.kept) {
+      appendProgressText(task.id, `AGY previous result kept in workspace: ${kept}`);
+    }
+  }
   ensureDirectories();
   const agyCmd = process.env.AGY_CMD || 'agy';
   const runningTask = updateTaskStatus(task, 'running');
@@ -2347,6 +3032,7 @@ function spawnAgyWorker(task, attempt = 1) {
     windowsHide: true,
     env: buildWorkerEnv(),
   });
+  rememberWinIdentity(child);
   trackWorker(task.id, child);
 
   let spawnError = null;
@@ -2355,11 +3041,9 @@ function spawnAgyWorker(task, attempt = 1) {
   let timedOut = false;
   const timer = setTimeout(() => {
     timedOut = true;
-    const blockedTask = markTaskBlockedByTimeout(task.id, runningTask, phaseTracker);
-    if (blockedTask) {
-      onTaskSettled(blockedTask);
-    }
-    killProcessTree(child);
+    settleWorkerTimeout(child, task.id, runningTask, phaseTracker).catch((error) => {
+      logStderr('timeout settle failed', error);
+    });
   }, timeoutMs);
 
   pipeStdoutProgress(task.id, child.stdout);
@@ -2387,15 +3071,6 @@ function spawnAgyWorker(task, attempt = 1) {
     const currentTask = readTaskSafely(task.id, 'agy worker close') || runningTask;
     const artifactPath = artifactResultPath(task.id);
 
-    // agy 有時只把答案印在 stdout、沒自己寫檔；exit 0 時用 stdout 補成 artifact。
-    if (!spawnError && code === 0 && !fs.existsSync(artifactPath) && stdout.trim()) {
-      try {
-        fs.writeFileSync(artifactPath, `${stdout.trim()}\n`, 'utf8');
-      } catch (err) {
-        logStderr('failed to write agy fallback artifact', err);
-      }
-    }
-
     let failureReason = null;
     if (spawnError) {
       failureReason = spawnError.message;
@@ -2403,8 +3078,24 @@ function spawnAgyWorker(task, attempt = 1) {
       const exitReason = code === null ? `signal ${signal || 'unknown'}` : `code ${code}`;
       const tail = stderr.trim().slice(-1000) || stdout.trim().slice(-1000);
       failureReason = `AGY exited with ${exitReason}: ${tail || 'no stderr or stdout output'}`;
-    } else if (!fs.existsSync(artifactPath)) {
-      failureReason = 'headless agy exited 0 with no output and no artifact';
+    } else {
+      const adopted = adoptAgyWorkspaceResult(task.id);
+      if (adopted.wroteFile && !adopted.moved) {
+        // 檔在，但搬不進成果區。這不是「沒寫檔」，不能改拿 stdout 的 DONE 摘要交差。
+        failureReason = agyMoveFailureReason(adopted.error, adopted.keptAt);
+        appendProgressText(task.id, failureReason);
+      } else if (!adopted.wroteFile && !fs.existsSync(artifactPath)) {
+        if (stdout.trim()) {
+          try {
+            fs.writeFileSync(artifactPath, `${stdout.trim()}\n`, 'utf8');
+          } catch (err) {
+            logStderr('failed to write agy fallback artifact', err);
+          }
+        }
+        if (!fs.existsSync(artifactPath)) {
+          failureReason = 'headless agy exited 0 with no output and no artifact';
+        }
+      }
     }
 
     if (!failureReason) {
@@ -2818,8 +3509,9 @@ function recordTaskAnswerInConversation(task, answer) {
 }
 
 // 等使用者回答的任務（blocked、blocked_reason=question），新的在前；filter 決定範圍（哪個 chat、哪段對話）。
+// 讀取被佔用一次就會整筆消失，/answer 會回沒有等待中的任務。這裡沿用單檔 8 次，不跟畫面清單。
 function listQuestionTasks(filter = () => true) {
-  return listTasks().filter((task) => isQuestionTask(task) && isUuidTaskId(task.id) && filter(task));
+  return listTasks({ attempts: 8 }).filter((task) => isQuestionTask(task) && isUuidTaskId(task.id) && filter(task));
 }
 
 // /answer <答案>（或 /answer <任務 id 前 8 碼> <答案>）：只有一個在等時直接用；兩個以上要指定 id 前綴，
@@ -2930,7 +3622,11 @@ ${preferences}`.trim();
 // 不帶 --add-dir，也不吃 CLAUDE_BYPASS_APPROVALS（聊天永遠不跳過權限）。
 // 多輪的前文只放進 stdin 的 prompt，這組參數不因為有沒有前文而改變。
 function buildClaudeChatArgs() {
-  return ['--print', '--tools', '', '--permission-mode', 'dontAsk', '--strict-mcp-config', '--no-session-persistence'];
+  return ['--print', '--tools', '', '--permission-mode', 'dontAsk', '--strict-mcp-config', '--no-session-persistence', ...claudeSettings.sourceArgs()];
+}
+
+function claudeChatCwd() {
+  return fs.mkdtempSync(path.join(os.tmpdir(), 'aiwff-chat-'));
 }
 
 // bot 有 model（已在 bots.js 驗過格式）才在固定參數後面加 --model；沒有就跟上面一模一樣。
@@ -3029,18 +3725,30 @@ function buildOpenAIChatMessages(text, history = [], bot) {
 function runClaudeChat(text, history = [], bot) {
   const claudeCmd = process.env.CLAUDE_CMD || 'claude';
   const prompt = buildClaudeChatPrompt(text, history, bot);
+  // cwd 放系統暫存目錄：不在 repo 裡，也就不會載入任務用的 CLAUDE.md（那份要求「動手執行」）。
+  const cwd = claudeChatCwd();
   return new Promise((resolve, reject) => {
-    // cwd 放系統暫存目錄：不在 repo 裡，也就不會載入任務用的 CLAUDE.md（那份要求「動手執行」）。
-    const child = spawnClaudeProcess(claudeCmd, buildClaudeChatArgsForBot(bot), { cwd: os.tmpdir() });
+    let child;
+    try {
+      child = spawnClaudeProcess(claudeCmd, buildClaudeChatArgsForBot(bot), { cwd });
+      rememberWinIdentity(child);
+    } catch (error) {
+      removeOwnedTempDir(cwd, 'aiwff-chat-');
+      reject(error);
+      return;
+    }
     let stdout = '';
     let stderr = '';
     let settled = false;
+    let timedOut = false;
     const finish = (error, value) => {
       if (settled) {
         return;
       }
       settled = true;
       clearTimeout(timer);
+      // 回覆或錯誤已經在參數裡，才刪這一輪的暫存夾。
+      removeOwnedTempDir(cwd, 'aiwff-chat-');
       if (error) {
         reject(error);
       } else {
@@ -3048,8 +3756,10 @@ function runClaudeChat(text, history = [], bot) {
       }
     };
     const timer = setTimeout(() => {
-      killProcessTree(child);
-      finish(Object.assign(new Error(`chat reply timed out after ${CHAT_TIMEOUT_MS / 1000}s`), { code: 'chat_timeout' }));
+      // 殺掉之後 close 會先送來結束碼 1。先記住這是逾時，close 才不會把 chat_timeout 蓋掉。
+      timedOut = true;
+      const timeoutError = Object.assign(new Error(`chat reply timed out after ${CHAT_TIMEOUT_MS / 1000}s`), { code: 'chat_timeout' });
+      killProcessTree(child).then(() => finish(timeoutError), () => finish(timeoutError));
     }, CHAT_TIMEOUT_MS);
 
     child.stdout.setEncoding('utf8');
@@ -3066,6 +3776,9 @@ function runClaudeChat(text, history = [], bot) {
     child.stdin.on('error', () => {});
     child.stdin.end(prompt);
     child.on('close', (code, signal) => {
+      if (timedOut) {
+        return;
+      }
       if (code !== 0) {
         const exitReason = code === null ? `signal ${signal || 'unknown'}` : `code ${code}`;
         const tail = stderr.trim().slice(-500) || stdout.trim().slice(-500);
@@ -4356,7 +5069,9 @@ function createRuntimeServer() {
 // 不收的話它會永遠掛在 running，帳上看起來像還有人在做。
 function sweepOrphanRunningTasks() {
   const swept = [];
-  for (const task of listTasks()) {
+  // 讀取被佔用一次時，佔位列的 status 是 failed，running 不會被收成 blocked，要等下次重啟。
+  // 重試到上限仍讀不動就跳過該筆：不改寫、不刪那個檔，例外留在 listTasks 裡面，這裡不外拋。
+  for (const task of listTasks({ attempts: 8 })) {
     if (task.status !== 'running' || !isSafeTaskId(task.id)) {
       continue;
     }
@@ -4447,6 +5162,8 @@ module.exports = {
   loadDotEnv,
   buildWorkerEnv,
   safeWriteJsonFile,
+  readJsonFile,
+  writeJsonFile,
   // 存檔當下驗 schema 這一包：violation 是純函式（好驗具名 cause），
   // safeWriteTaskFile 是實際的落檔口（好驗「拒絕時目標檔不被動到」）。
   taskSchemaViolation,
@@ -4454,6 +5171,9 @@ module.exports = {
   readTaskSafely,
   appendProgressText,
   listTasks,
+  // 啟動清掃與待答清單在讀取被佔用一次時仍要做對。開出入口才驗得到；daemon 直接執行不經過這裡。
+  listQuestionTasks,
+  sweepOrphanRunningTasks,
   failedTaskBacklog,
   readRuntimeVersion,
   // 0 筆的具名理由是純函式，開出入口才驗得到「三種 0 分得開」。
@@ -4491,6 +5211,14 @@ module.exports = {
   buildAgyArgs,
   writeAgyPromptFile,
   killProcessTree,
+  bindWinIdentity,
+  settleWorkerTimeout,
+  readPipeLine,
+  parseClaudeVersion,
+  claudeVersionAllowsBoundary,
+  ensureClaudeBoundarySettings,
+  appendClaudeBoundaryArgs,
+  CLAUDE_BOUNDARY_SETTINGS,
   createRuntimeServer,
   // 聊天模式：模式讀法與 Claude 聊天參數開出入口，才驗得到「無工具、不吃 bypass」。
   runtimeChatMode,

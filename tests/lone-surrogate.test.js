@@ -1,3 +1,4 @@
+require('./helpers/sandbox').enter();
 // Lone UTF-16 surrogates (half an emoji from a cut-off CLI chunk, or the 4000-char slice
 // landing between a surrogate pair) must be replaced with U+FFFD before hitting disk, so the
 // saved file is strict JSON / valid UTF-8 for any reader, not just Node.

@@ -107,7 +107,9 @@ CLAUDE_BYPASS_APPROVALS=1
 AIWFF_ALLOW_DANGEROUS_CLAUDE_BYPASS=1
 ```
 
-If `CLAUDE_BYPASS_APPROVALS` is set alone, the daemon ignores it and logs a `SECURITY WARNING`. Real Claude workers start in `data/workspaces/<task_id>` instead of the repository root, receive `--add-dir data/artifacts`, and default to `--disallowedTools Bash,PowerShell`. `AIWFF_CLAUDE_ALLOWED_TOOLS` can explicitly pass an allowlist through `--allowedTools`.
+If `CLAUDE_BYPASS_APPROVALS` is set alone, the daemon ignores it and logs a `SECURITY WARNING`. Real Claude workers start in `data/workspaces/<task_id>` instead of the repository root, receive `--add-dir data/artifacts`, and default to `--disallowedTools Bash,PowerShell`. `AIWFF_CLAUDE_ALLOWED_TOOLS` can explicitly pass an allowlist through `--allowedTools`. When `AIWFF_CLAUDE_ALLOWED_TOOLS` is unset, the default is `acceptEdits`, which auto-accepts file edits.
+
+Real workers also receive `--settings <repo>/.aiwff/claude-boundary.json`. That file is outside the task workspace and outside `data/artifacts`, and it sets `permissions.blockWritesOutsideWorkingDirectories` to true. The setting blocks Write, Edit, and NotebookEdit outside the task workspace and the `--add-dir` artifacts directory. It does not block ordinary commands, MCP, or hooks. Bash and PowerShell stay on the deny list. Claude Code must be 2.1.317 or newer; if the version is older or `claude --version` cannot be read, the real worker does not start. Changing an allowlist entry from `Write` to `Write(*)` is not this boundary.
 
 ## Runtime Guardrails
 
@@ -130,6 +132,7 @@ These are the current enforced boundaries and remaining gaps. Each row reflects 
 | Real Claude worker cwd | Real Claude workers run from `data/workspaces/<task_id>`, not the repository root. | This reduces accidental repo-root access through cwd, but does not by itself prevent absolute-path access. |
 | Artifact writes from Claude | Real Claude workers receive `--add-dir data/artifacts`, preserving the intended artifact output path. | This is a Claude CLI boundary, not an operating-system write-denial boundary. |
 | Claude tools | Real Claude workers default to `--disallowedTools Bash,PowerShell`; `AIWFF_CLAUDE_ALLOWED_TOOLS` can explicitly pass `--allowedTools`. | On Windows there is no Landlock, Seatbelt, or equivalent OS sandbox here; tool flags are CLI-level restrictions only. |
+| Claude write boundary | Real workers get `--settings` pointing at `.aiwff/claude-boundary.json` (`blockWritesOutsideWorkingDirectories: true`). That blocks Write, Edit, and NotebookEdit outside the task workspace and `--add-dir` `data/artifacts`. Claude Code must be >= 2.1.317 or the real worker does not start. | The setting does not block ordinary commands, MCP, or hooks. Bash and PowerShell stay denied. `Write(*)` is not this boundary. |
 | Dangerous Claude bypass | `--dangerously-skip-permissions` requires both `CLAUDE_BYPASS_APPROVALS=1` and `AIWFF_ALLOW_DANGEROUS_CLAUDE_BYPASS=1`; enabled or ignored bypass attempts log a `SECURITY WARNING`. | The bypass remains dangerous when explicitly double opted in. |
 
 ## Mock-first Boundaries

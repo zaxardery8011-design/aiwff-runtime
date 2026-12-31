@@ -1,3 +1,4 @@
+require('./helpers/sandbox').enter();
 // readBody：中文跨 chunk 不亂碼、上限算 bytes。用假的 req（EventEmitter）餵 Buffer 片段。
 const assert = require('node:assert/strict');
 const { EventEmitter } = require('node:events');

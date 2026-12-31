@@ -1,3 +1,4 @@
+require('./helpers/sandbox').enter();
 // 斷點續傳：任務中斷（失敗／逾時／runtime 重啟）後用同一個 id 續跑，
 // worker 寫在 workspace 的 CHECKPOINT.txt 會被帶進下一棒，已完成的步驟不重做。
 const assert = require('node:assert/strict');
@@ -105,11 +106,11 @@ function writeFakeClaude(name, scriptBody) {
   fs.writeFileSync(scriptPath, scriptBody);
   if (process.platform === 'win32') {
     const commandPath = path.join(binDir, `${name}.cmd`);
-    fs.writeFileSync(commandPath, `@echo off\r\n"${process.execPath}" "${scriptPath}" %*\r\n`);
+    fs.writeFileSync(commandPath, `@echo off\r\nif /i "%~1"=="--version" (\r\n  echo 2.1.354\r\n  exit /b 0\r\n)\r\n"${process.execPath}" "${scriptPath}" %*\r\n`);
     return commandPath;
   }
   const commandPath = path.join(binDir, name);
-  fs.writeFileSync(commandPath, `#!/bin/sh\nexec "${process.execPath}" "${scriptPath}" "$@"\n`);
+  fs.writeFileSync(commandPath, `#!/bin/sh\nif [ "$1" = "--version" ]; then\n  echo 2.1.354\n  exit 0\nfi\nexec "${process.execPath}" "${scriptPath}" "$@"\n`);
   fs.chmodSync(commandPath, 0o755);
   return commandPath;
 }
@@ -383,8 +384,8 @@ async function resumeWhenPreviousRunEnds(port, taskId, timeoutMs = 8000) {
   }
 }
 
-// 假 worker：A/B/C 每步 1.2 秒，做完一步才記 completed.log 與 CHECKPOINT。逾時 2 秒時每棒只做得完一步；
-// 被砍的那棒如果其實沒死，它會繼續把下一步做完，completed.log 就會出現重複的步驟。
+// 假 worker：A/B/C 每步 1.2 秒。一步只寫 checkpoint 一行。再寫第二個檔會讓逾時落在兩個寫入中間，
+// 下一棒會把那一步再做一次，或帳上少一行。最後一行沒換行就當沒寫完，跟 runtime 讀法一樣。
 function slowStepClaudeScript(stateDir) {
   return `
 const fs = require('fs');
@@ -401,12 +402,18 @@ process.stdin.on('end', async () => {
   run += 1;
   fs.writeFileSync(counterFile, String(run));
   const checkpoint = input.match(/就在 (.+CHECKPOINT\\.txt) 追加一行/)[1];
+  fs.mkdirSync(path.dirname(checkpoint), { recursive: true });
+  fs.closeSync(fs.openSync(checkpoint, 'a'));
   let done = [];
-  try { done = fs.readFileSync(checkpoint, 'utf8').split(/\\r?\\n/).filter(Boolean); } catch (_) {}
+  try {
+    const text = fs.readFileSync(checkpoint, 'utf8');
+    const parts = text.split(/\\r?\\n/);
+    parts.pop();
+    done = parts.map((line) => line.trim()).filter(Boolean);
+  } catch (_) {}
   for (const step of ['A', 'B', 'C']) {
     if (done.includes(step)) continue;
     await new Promise((resolve) => setTimeout(resolve, 1200));
-    fs.appendFileSync(path.join(stateDir, 'completed.log'), 'run' + run + ':' + step + '\\n');
     fs.appendFileSync(checkpoint, step + '\\n');
   }
   fs.writeFileSync(input.match(/結果請寫到: (.+)/)[1].trim(), 'DONE: all steps\\n');
@@ -446,10 +453,11 @@ test('resume after a real-worker timeout: the timed-out run is really killed, so
     assert.ok(resumes >= 2, `three 1.2s steps cannot fit in one 2s run (resumes=${resumes})`);
     // 等久一點再讀：被砍的那棒如果沒死，這段時間內會把下一步補寫進來。
     await sleep(3000);
-    const completed = fs.readFileSync(path.join(stateDir, 'completed.log'), 'utf8').split('\n').filter(Boolean);
-    const steps = completed.map((entry) => entry.split(':')[1]);
-    assert.deepEqual(steps, ['A', 'B', 'C'], `each step completes exactly once: ${completed.join(', ')}`);
-    assert.equal(fs.readFileSync(agentModule.checkpointPath(created.id), 'utf8'), 'A\nB\nC\n');
+    const checkpointText = fs.readFileSync(agentModule.checkpointPath(created.id), 'utf8');
+    const steps = checkpointText.split(/\n/);
+    steps.pop();
+    assert.deepEqual(steps, ['A', 'B', 'C'], `each step completes exactly once: ${JSON.stringify(checkpointText)}`);
+    assert.equal(checkpointText, 'A\nB\nC\n');
     assert.equal(fs.existsSync(path.join(WORKSPACES_DIR, created.id, 'WORKER.pid')), false, 'pid file is removed when the run ends');
     // last_error 只留最近一次原因，不會一棒一棒越包越長（F8）。
     assert.equal(countMatches(task.last_error, 'resumed after'), 1, task.last_error);

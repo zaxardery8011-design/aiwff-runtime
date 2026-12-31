@@ -1,3 +1,4 @@
+require('./helpers/sandbox').enter();
 // WebUI 進度面板：讀取失敗時要顯示具名錯誤；有上次成功的內容就一併保留，不畫成空清單。
 // 只把 webui.html 的 renderEvents 抽進 node:vm，周邊 helper 用最小 stub。
 const assert = require('node:assert/strict');

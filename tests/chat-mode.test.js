@@ -1,3 +1,4 @@
+require('./helpers/sandbox').enter();
 // 聊天模式（AIWFF_MODE）測試：路由表、POST /api/chat、TG 路由、webui 對話框、Claude 聊天參數。
 // 同一個 process 內起 runtime server 與假 Telegram（只綁 127.0.0.1）；不叫真 claude（用假的 CLI 腳本），
 // 不連真 Telegram。假 CLI 放系統暫存目錄，結束時清掉；自己建的任務檔在 after 裡清掉。
@@ -83,11 +84,11 @@ function writeFakeClaude(name, scriptBody) {
   fs.writeFileSync(scriptPath, scriptBody);
   if (process.platform === 'win32') {
     const commandPath = path.join(BIN_DIR, `${name}.cmd`);
-    fs.writeFileSync(commandPath, `@echo off\r\n"${process.execPath}" "${scriptPath}" %*\r\n`);
+    fs.writeFileSync(commandPath, `@echo off\r\nif /i "%~1"=="--version" (\r\n  echo 2.1.354\r\n  exit /b 0\r\n)\r\n"${process.execPath}" "${scriptPath}" %*\r\n`);
     return commandPath;
   }
   const commandPath = path.join(BIN_DIR, name);
-  fs.writeFileSync(commandPath, `#!/bin/sh\nexec "${process.execPath}" "${scriptPath}" "$@"\n`);
+  fs.writeFileSync(commandPath, `#!/bin/sh\nif [ "$1" = "--version" ]; then\n  echo 2.1.354\n  exit 0\nfi\nexec "${process.execPath}" "${scriptPath}" "$@"\n`);
   fs.chmodSync(commandPath, 0o755);
   return commandPath;
 }
@@ -455,6 +456,8 @@ test('Claude 聊天參數：無工具、單輪、不吃 bypass，cwd 不在 repo
     'dontAsk',
     '--strict-mcp-config',
     '--no-session-persistence',
+    '--setting-sources',
+    '',
   ]);
 });
 
@@ -468,6 +471,58 @@ test('Claude 聊天失敗：回 502 與具名原因，不建任務（假 CLI exi
   assert.equal(res.status, 502, res.raw);
   assert.match(res.json.error, /code 3: fake auth failure/);
   assert.deepEqual(taskFileNames(), before);
+});
+
+function chatTempNames() {
+  return fs.readdirSync(os.tmpdir()).filter((name) => /^aiwff-chat-[A-Za-z0-9]{6}$/.test(name));
+}
+
+test('five claude chats leave no new temp dir on success, failure, and timeout, and spare a sibling', async () => {
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), 'aiwff-chat-mode-keep-'));
+  const sibling = fs.mkdtempSync(path.join(os.tmpdir(), 'aiwff-chat-'));
+  const nested = path.join(parent, 'aiwff-chat-KEEPME');
+  fs.mkdirSync(nested);
+  fs.writeFileSync(path.join(nested, 'keep.txt'), 'keep\n');
+  fs.writeFileSync(path.join(sibling, 'keep.txt'), 'keep\n');
+  try {
+    const before = new Set(chatTempNames());
+    process.env.AIWFF_MODE = 'both';
+    process.env.MOCK_WORKER = '';
+    process.env.ENABLE_REAL_CLAUDE_WORKER = '1';
+
+    async function say(name, script, text) {
+      process.env.CLAUDE_CMD = writeFakeClaude(name, script);
+      return request(port, 'POST', '/api/chat', { headers: AUTH, payload: { text } });
+    }
+
+    const first = await say('five-ok-1', captureChatClaude(path.join(BIN_DIR, 'five-ok-1.json')), '第一句');
+    assert.equal(first.status, 200, first.raw);
+    assert.equal(first.json.reply, '假 claude 的回答：你好！');
+    const second = await say('five-ok-2', captureChatClaude(path.join(BIN_DIR, 'five-ok-2.json')), '第二句');
+    assert.equal(second.status, 200, second.raw);
+    assert.equal(second.json.reply, '假 claude 的回答：你好！');
+    const failed = await say('five-fail', FAILING_CLAUDE, '第三句');
+    assert.equal(failed.status, 502, failed.raw);
+    const timed = await say('five-hang', HANGING_CLAUDE, '第四句');
+    assert.equal(timed.status, 502, timed.raw);
+    assert.equal(timed.json.code, 'chat_timeout');
+    const fifth = await say('five-ok-3', captureChatClaude(path.join(BIN_DIR, 'five-ok-3.json')), '第五句');
+    assert.equal(fifth.status, 200, fifth.raw);
+    assert.equal(fifth.json.reply, '假 claude 的回答：你好！');
+
+    let added = chatTempNames().filter((name) => !before.has(name));
+    const settleDeadline = Date.now() + 4000;
+    while (added.length && Date.now() < settleDeadline) {
+      await sleep(100);
+      added = chatTempNames().filter((name) => !before.has(name));
+    }
+    assert.deepEqual(added, [], `new chat dirs: ${added.join(',')}`);
+    assert.equal(fs.readFileSync(path.join(sibling, 'keep.txt'), 'utf8'), 'keep\n');
+    assert.equal(fs.readFileSync(path.join(nested, 'keep.txt'), 'utf8'), 'keep\n');
+  } finally {
+    fs.rmSync(sibling, { recursive: true, force: true });
+    fs.rmSync(parent, { recursive: true, force: true });
+  }
 });
 
 test('Claude 聊天逾時：到時間就回 chat_timeout，不會一直掛著（假 CLI 不回）', async () => {

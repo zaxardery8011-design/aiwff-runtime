@@ -1,3 +1,4 @@
+require('./helpers/sandbox').enter();
 // 記憶檔（facts.md / preferences.md）不在時 worker 照跑，但要有訊號：
 // 讀的時候留一筆 memory_empty 到 stderr，health 回 memory_files 列出各檔在不在。
 const assert = require('node:assert/strict');

@@ -1,3 +1,4 @@
+require('./helpers/sandbox').enter();
 // 多個 bot（J3）測試：bot 目錄、聊天人設與固定安全段、--model、GET /api/bots、POST /api/chat 的 bot_id、
 // Telegram 的 /bots 與 /bot、chat_state、WebUI 清單。
 // 同一個 process 內起 runtime server、假 Telegram、假 OpenAI 相容端點（都只綁 127.0.0.1）；不叫真 claude、不連真網路。
@@ -33,7 +34,7 @@ const OLD_PERSONA_LINE = '你是用戶的本地 AI 助理，現在是聊天模�
 const SAFETY_LINE =
   '這條路徑沒有工具、不能讀寫檔案，也不會建立任務；不要假裝做了任何事。用戶要你動手做事時，請他改用 /task 開頭。';
 // 審查 F6 的寫死陣列：拿預期值比，不拿函式自己的輸出比。
-const BASE_CHAT_ARGV = ['--print', '--tools', '', '--permission-mode', 'dontAsk', '--strict-mcp-config', '--no-session-persistence'];
+const BASE_CHAT_ARGV = ['--print', '--tools', '', '--permission-mode', 'dontAsk', '--strict-mcp-config', '--no-session-persistence', '--setting-sources', ''];
 
 const ALPHA_PERSONA = '你是阿爾法測試人設，回答一律很短。';
 const BETA_PERSONA = '你是貝塔測試人設，喜歡用條列。';
@@ -124,11 +125,11 @@ function writeFakeClaude(name, scriptBody) {
   fs.writeFileSync(scriptPath, scriptBody);
   if (process.platform === 'win32') {
     const commandPath = path.join(BIN_DIR, `${name}.cmd`);
-    fs.writeFileSync(commandPath, `@echo off\r\n"${process.execPath}" "${scriptPath}" %*\r\n`);
+    fs.writeFileSync(commandPath, `@echo off\r\nif /i "%~1"=="--version" (\r\n  echo 2.1.354\r\n  exit /b 0\r\n)\r\n"${process.execPath}" "${scriptPath}" %*\r\n`);
     return commandPath;
   }
   const commandPath = path.join(BIN_DIR, name);
-  fs.writeFileSync(commandPath, `#!/bin/sh\nexec "${process.execPath}" "${scriptPath}" "$@"\n`);
+  fs.writeFileSync(commandPath, `#!/bin/sh\nif [ "$1" = "--version" ]; then\n  echo 2.1.354\n  exit 0\nfi\nexec "${process.execPath}" "${scriptPath}" "$@"\n`);
   fs.chmodSync(commandPath, 0o755);
   return commandPath;
 }

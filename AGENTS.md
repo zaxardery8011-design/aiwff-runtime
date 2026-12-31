@@ -5,7 +5,7 @@ This repository is a mock-first local runtime. Keep all work inside this reposit
 Allowed:
 
 - Run `npm install`.
-- Run `npm run doctor`, `npm run demo`, `npm run verify-demo`, `npm run test`, and `npm run web`.
+- Run `npm run doctor`, `npm run demo`, `npm run verify-demo`, and `npm run web`.
 - Read files inside this repository.
 
 Forbidden:
@@ -22,6 +22,5 @@ Default validation flow:
 npm run doctor
 npm run demo
 npm run verify-demo
-npm run test
 ```
 
