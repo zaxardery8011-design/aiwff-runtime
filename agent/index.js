@@ -2440,7 +2440,100 @@ async function spawnClaudeWorker(task, attempt = 1) {
   const claudeCmd = process.env.CLAUDE_CMD || 'claude';
   const launchToken = holdClaudeLaunch(task.id);
   if (!launchToken) return;
-  const runningTask = updateTaskStatus(task, 'running');
+  // 名額已在手上、close 還沒掛上。這段任何丟錯：仍是擁有者且任務還在 running 才結案；
+  // 否則只清自己的計時器與名額。工人已開就先停掉，名額等它結束才放。
+  let child = null;
+  let launched = false;
+  let closeBound = false;
+  let spawnError = null;
+  let stderr = '';
+  let stdout = '';
+  let timedOut = false;
+  let timer = null;
+  let runningTask = null;
+  let startupFailed = null;
+  let startupSettled = false;
+  const phaseTracker = createWorkerPhaseTracker('spawn');
+  const clearOwnTimer = () => {
+    clearTimeout(timer);
+    timer = null;
+    const current = claudeLaunchOwner(task.id, launchToken);
+    if (current && current.timer) {
+      clearTimeout(current.timer);
+      current.timer = null;
+    }
+  };
+  const releaseOwnSlot = () => {
+    clearOwnTimer();
+    releaseClaudeLaunch(task.id, launchToken);
+  };
+  const settleStartupFailure = (reason) => {
+    if (startupSettled) return;
+    const owner = claudeLaunchOwner(task.id, launchToken);
+    const current = owner ? (readTaskSafely(task.id, 'claude launch abort') || runningTask) : null;
+    if (!owner || !current || current.status !== 'running') return;
+    startupSettled = true;
+    failAgyBeforeSpawn(current, attempt, reason);
+  };
+  const stopStartedWorker = () => {
+    if (!child) return;
+    if (!closeBound) {
+      closeBound = true;
+      try {
+        child.on('close', () => {
+          settleStartupFailure(startupFailed);
+          releaseClaudeLaunch(task.id, launchToken);
+          clearTimeout(timer);
+        });
+      } catch (error) {
+        logStderr('claude launch abort close bind failed', error);
+        releaseClaudeLaunch(task.id, launchToken);
+        clearTimeout(timer);
+      }
+    }
+    if (process.platform === 'win32') {
+      killProcessTree(child).catch((error) => {
+        logStderr('claude launch abort kill failed', error);
+        try { child.kill(); } catch (_) {}
+      });
+      return;
+    }
+    try { child.kill(); } catch (error) {
+      logStderr('claude launch abort kill failed', error);
+    }
+  };
+  const abortLaunch = (error) => {
+    const detail = error && error.message ? error.message : ((error && error.code) || 'unknown');
+    const reason = `claude could not finish starting the worker: ${detail}`;
+    startupFailed = reason;
+    try {
+      if (launched && child) {
+        clearOwnTimer();
+        stopStartedWorker();
+        settleStartupFailure(reason);
+        return;
+      }
+      const owner = claudeLaunchOwner(task.id, launchToken);
+      if (!owner) {
+        clearOwnTimer();
+        return;
+      }
+      const current = readTaskSafely(task.id, 'claude launch abort') || runningTask;
+      if (!current || current.status !== 'running') {
+        releaseOwnSlot();
+        return;
+      }
+      try {
+        settleStartupFailure(reason);
+      } finally {
+        releaseOwnSlot();
+      }
+    } catch (settleError) {
+      logStderr('claude launch abort settle failed', settleError);
+    }
+  };
+  try {
+  runningTask = updateTaskStatus(task, 'running');
   const timeoutMs = normalizeWorkerTimeoutSec(task) * 1000;
   const workerCwd = taskWorkspacePath(task.id);
   fs.mkdirSync(workerCwd, { recursive: true });
@@ -2463,14 +2556,6 @@ async function spawnClaudeWorker(task, attempt = 1) {
     settleEnvFailure(runningTask, `worker command not found: ${claudeCmd}`, envFailureOf('missing_tool'), attempt);
     return;
   }
-  const phaseTracker = createWorkerPhaseTracker('spawn');
-  let child = null;
-  let launched = false;
-  let spawnError = null;
-  let stderr = '';
-  let stdout = '';
-  let timedOut = false;
-  let timer = null;
   const armTimer = () => {
     if (!claudeLaunchOwner(task.id, launchToken)) return;
     clearTimeout(timer);
@@ -2545,15 +2630,12 @@ async function spawnClaudeWorker(task, attempt = 1) {
     abandonLaunch();
     return;
   }
+  // 用 await 之後讀回的這一輪任務組 prompt，續跑的回答與 resume_count 才不會是上一輪的。
+  // 讀檔失敗發生在開工人之前，不會留下已啟動的名額。
+  const prompt = buildClaudePrompt(spawnTask);
   armTimer();
   appendProgressText(task.id, `Claude spawn args=${JSON.stringify(args)} cwd=${workerCwd}`);
-  try {
-    child = spawnClaudeProcess(claudeCmd, args, { cwd: workerCwd });
-  } catch (error) {
-    clearTimeout(timer);
-    abandonLaunch();
-    throw error;
-  }
+  child = spawnClaudeProcess(claudeCmd, args, { cwd: workerCwd });
   launched = true;
   markClaudeLaunchStarted(task.id, launchToken);
   rememberWinIdentity(child);
@@ -2580,11 +2662,17 @@ async function spawnClaudeWorker(task, attempt = 1) {
   child.stdin.on('error', (error) => {
     stderr += `\nstdin error: ${error.message}`;
   });
-  child.stdin.end(buildClaudePrompt(spawnTask));
+  child.stdin.end(prompt);
   // prompt 已交出去：卡在這裡代表對面收了題目但一個字都還沒回。
   phaseTracker.enter('prompt_sent');
 
   child.on('close', (code, signal) => {
+    if (startupFailed) {
+      settleStartupFailure(startupFailed);
+      releaseClaudeLaunch(task.id, launchToken);
+      clearTimeout(timer);
+      return;
+    }
     releaseClaudeLaunch(task.id, launchToken);
     clearTimeout(timer);
     if (timedOut) {
@@ -2651,6 +2739,10 @@ async function spawnClaudeWorker(task, attempt = 1) {
     });
     onTaskSettled(failedTask);
   });
+  closeBound = true;
+  } catch (error) {
+    abortLaunch(error);
+  }
 }
 
 function shouldUseMockWorker() {

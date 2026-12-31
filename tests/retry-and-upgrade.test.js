@@ -428,3 +428,56 @@ test('launch owner: leaving running with the version probe still hanging is not 
   }
   assert.equal(fs.existsSync(path.join(dir, 'runs')), false);
 }));
+
+// 把目標路徑換成資料夾，製造真的 EISDIR。收尾只改名，不刪。
+function parkPathAsDirectory(target) {
+  const fileAside = `${target}.file-aside`;
+  const dirAside = `${target}.dir-aside`;
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  if (fs.existsSync(target)) fs.renameSync(target, fileAside);
+  fs.mkdirSync(target);
+  return () => {
+    if (fs.existsSync(target) && fs.lstatSync(target).isDirectory()) fs.renameSync(target, dirAside);
+    if (!fs.existsSync(target) && fs.existsSync(fileAside)) fs.renameSync(fileAside, target);
+  };
+}
+
+function workerLeftBehind(id) {
+  return fs.existsSync(path.join(ROOT, 'data', 'workspaces', id, 'WORKER.pid'));
+}
+
+async function prepFaultThenResume(ctx, target) {
+  const restore = parkPathAsDirectory(target);
+  let id;
+  try {
+    const created = await request(ctx.port, 'POST', '/api/tasks', { title: 't', instruction: 'i', timeout_sec: 30 });
+    assert.equal(created.status, 201);
+    id = created.body.id;
+    const settled = await waitUntil(() => {
+      const task = ctx.readTask(id);
+      if (task.status !== 'failed' && task.status !== 'blocked') return null;
+      if (workerLeftBehind(id)) return null;
+      if (fs.existsSync(path.join(ctx.dir, 'runs'))) return null;
+      return task;
+    });
+    const reason = [settled.error, settled.last_error, settled.env_hint].filter(Boolean).join(' ');
+    assert.match(reason, /EISDIR/);
+  } finally {
+    restore();
+  }
+  const resumed = await request(ctx.port, 'POST', `/api/tasks/${id}/resume`, { answer: ROUND2_ANSWER });
+  assert.equal(resumed.status, 202);
+  assert.equal(resumed.body.task.resume_count, 1);
+  const done = await waitUntil(() => {
+    const task = ctx.readTask(id);
+    return task.status === 'done' && task.resume_count === 1 ? task : null;
+  });
+  assert.equal(done.resume_answer, ROUND2_ANSWER);
+  assert.equal(fs.readFileSync(path.join(ctx.dir, 'runs'), 'utf8'), 'x');
+  assert.match(fs.readFileSync(path.join(ctx.dir, 'prompt'), 'utf8'), /ROUND2-ANSWER/);
+  assert.equal(workerLeftBehind(id), false);
+}
+
+test('launch cleanup: unreadable CLAUDE.md settles the task and resume finishes after the file is restored', { timeout: 30000 }, () => withDaemon((ctx) => prepFaultThenResume(ctx, path.join(ROOT, 'CLAUDE.md'))));
+
+test('launch cleanup: boundary settings path that is a directory settles the task and resume finishes after it is restored', { timeout: 30000 }, () => withDaemon((ctx) => prepFaultThenResume(ctx, path.join(ROOT, '.aiwff', 'claude-boundary.json'))));
