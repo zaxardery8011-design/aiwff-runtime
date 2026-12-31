@@ -2486,7 +2486,64 @@ function findCsc() {
   return candidates.find((candidate) => fs.existsSync(candidate)) || '';
 }
 
+function fakeAgyRetryHalfProgram() {
+  return `#!/usr/bin/env node
+const fs = require('fs');
+const path = require('path');
+const prompt = fs.readFileSync(path.join(process.cwd(), 'AGY_PROMPT.md'), 'utf8');
+const marker = '\\u7D50\\u679C\\u8ACB\\u5BEB\\u5230: ';
+const at = prompt.indexOf(marker);
+if (at < 0) process.exit(3);
+const rest = prompt.slice(at + marker.length);
+const nl = rest.search(/\\r|\\n/);
+const to = (nl < 0 ? rest : rest.slice(0, nl)).trim();
+const counter = path.join(__dirname, 'attempts.txt');
+let n = 0;
+try { n = parseInt(fs.readFileSync(counter, 'utf8'), 10) || 0; } catch (_) {}
+n += 1;
+fs.writeFileSync(counter, String(n));
+if (n === 1) {
+  fs.mkdirSync(path.dirname(to), { recursive: true });
+  fs.writeFileSync(to, 'HALF FROM ATTEMPT 1\\n');
+  process.stderr.write('boom');
+  process.exit(1);
+}
+process.exit(0);
+`;
+}
+
+function fakeAgyRetryHalfCSharp() {
+  return `using System;
+using System.IO;
+class FakeAgy {
+  static int Main() {
+    var prompt = File.ReadAllText(Path.Combine(Directory.GetCurrentDirectory(), "AGY_PROMPT.md"), new System.Text.UTF8Encoding(false));
+    var marker = "\\u7D50\\u679C\\u8ACB\\u5BEB\\u5230: ";
+    var at = prompt.IndexOf(marker);
+    if (at < 0) return 3;
+    var rest = prompt.Substring(at + marker.Length);
+    var nl = rest.IndexOfAny(new char[] { '\\r', '\\n' });
+    var target = (nl < 0 ? rest : rest.Substring(0, nl)).Trim();
+    var counter = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "attempts.txt");
+    var n = 0;
+    if (File.Exists(counter)) int.TryParse(File.ReadAllText(counter), out n);
+    n += 1;
+    File.WriteAllText(counter, n.ToString(), new System.Text.UTF8Encoding(false));
+    if (n == 1) {
+      var parent = Path.GetDirectoryName(target);
+      if (!string.IsNullOrEmpty(parent)) Directory.CreateDirectory(parent);
+      File.WriteAllText(target, "HALF FROM ATTEMPT 1\\n", new System.Text.UTF8Encoding(false));
+      Console.Error.Write("boom");
+      return 1;
+    }
+    return 0;
+  }
+}
+`;
+}
+
 function fakeAgyProgram(mode) {
+  if (mode === 'retry-half') return fakeAgyRetryHalfProgram();
   const writeStdout = mode === 'stdout'
     ? "process.stdout.write('STDOUT BODY ONLY\\n');"
     : (mode === 'done' ? "process.stdout.write('DONE: summary only\\n');" : '');
@@ -2510,6 +2567,7 @@ ${writeStdout}
 }
 
 function fakeAgyCSharp(mode) {
+  if (mode === 'retry-half') return fakeAgyRetryHalfCSharp();
   const writeStdout = mode === 'stdout'
     ? 'Console.Write("STDOUT BODY ONLY\\n");'
     : (mode === 'done' ? 'Console.Write("DONE: summary only\\n");' : '');
@@ -2556,16 +2614,50 @@ function writeFakeAgy(name, mode) {
   return script;
 }
 
-async function runFakeAgy(mode) {
+function writeAgyRenameBusyPreload() {
+  const filePath = path.join(DATA_DIR, 'test-bin', 'agy-result-rename-busy.js');
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const lines = [
+    "'use strict';",
+    "const fs = require('fs');",
+    'const original = fs.renameSync;',
+    'const counter = process.env.PROBE_EBUSY_COUNT;',
+    'fs.renameSync = function (from, to) {',
+    "  if (process.env.PROBE_EBUSY === '1' && /\\.result\\.md$/i.test(String(from)) && /artifacts/i.test(String(to))) {",
+    '    if (counter) {',
+    '      let n = 0;',
+    "      try { n = parseInt(fs.readFileSync(counter, 'utf8'), 10) || 0; } catch (_) {}",
+    '      fs.writeFileSync(counter, String(n + 1));',
+    '    }',
+    "    const error = new Error('EBUSY: resource busy or locked, rename (probe)');",
+    "    error.code = 'EBUSY';",
+    '    throw error;',
+    '  }',
+    '  return original.apply(this, arguments);',
+    '};',
+    '',
+  ];
+  fs.writeFileSync(filePath, lines.join('\n'));
+  return filePath;
+}
+
+async function runFakeAgy(mode, extraEnv = {}) {
   resetDataDir();
   const agyCmd = writeFakeAgy(`agy-${mode}`, mode);
-  const runtime = await startDaemon({
+  const env = {
     MOCK_WORKER: '',
     AIWFF_WORKER_PROVIDER: 'agy',
     AGY_CMD: agyCmd,
     MAX_TASK_RETRIES: '0',
     RETRY_BACKOFF_MS: '10',
-  });
+    ...extraEnv,
+  };
+  if (env.PROBE_EBUSY === '1') {
+    const preload = writeAgyRenameBusyPreload().replace(/\\/g, '/');
+    env.NODE_OPTIONS = `--require ${preload}`;
+    env.PROBE_EBUSY_COUNT = path.join(DATA_DIR, 'test-bin', 'ebusy-count.txt');
+  }
+  const runtime = await startDaemon(env);
   try {
     const created = await requestJson(runtime.port, 'POST', '/api/tasks', {
       title: `agy ${mode}`,
@@ -2598,6 +2690,38 @@ test('agy stdout becomes the artifact when no result file is written', async () 
   const { task, artifact, stderr } = await runFakeAgy('stdout');
   assert.equal(task.status, 'done', `${task.error || ''}\n${stderr.slice(-500)}`);
   assert.equal(artifact, 'STDOUT BODY ONLY\n');
+});
+
+test('agy retry leaves the previous partial out of the result', async () => {
+  const { task, artifact, stderr } = await runFakeAgy('retry-half', {
+    MAX_TASK_RETRIES: '1',
+    RETRY_BACKOFF_MS: '10',
+  });
+  assert.notEqual(task.status, 'done', `status=${task.status} artifact=${JSON.stringify(artifact)} error=${task.error || ''} stderr=${stderr.slice(-500)}`);
+  assert.equal(task.status, 'failed');
+  assert.equal(artifact, '');
+  assert.equal(fs.readFileSync(path.join(DATA_DIR, 'test-bin', 'agy-retry-half', 'attempts.txt'), 'utf8').trim(), '2');
+  const workspace = path.join(DATA_DIR, 'workspaces', task.id);
+  const kept = fs.readdirSync(workspace).filter((name) => name.includes('.result.kept-'));
+  assert.equal(kept.length, 1, fs.readdirSync(workspace).join(','));
+  assert.equal(fs.readFileSync(path.join(workspace, kept[0]), 'utf8'), 'HALF FROM ATTEMPT 1\n');
+  assert.equal(fs.existsSync(path.join(workspace, `${task.id}.result.md`)), false);
+  const progress = fs.readFileSync(path.join(DATA_DIR, 'tasks', `${task.id}.progress.jsonl`), 'utf8');
+  const texts = progress.split(/\r?\n/).filter(Boolean).map((line) => JSON.parse(line).text);
+  assert.ok(texts.some((text) => text.includes(kept[0])), texts.join('\n'));
+});
+
+test('agy result move failure is not a done summary', async () => {
+  const { task, artifact, stderr } = await runFakeAgy('done', { PROBE_EBUSY: '1' });
+  assert.notEqual(task.status, 'done', `status=${task.status} artifact=${JSON.stringify(artifact)} error=${task.error || ''} stderr=${stderr.slice(-500)}`);
+  assert.equal(task.status, 'failed');
+  assert.equal(artifact, '');
+  const workspaceFile = path.join(DATA_DIR, 'workspaces', task.id, `${task.id}.result.md`);
+  assert.equal(fs.readFileSync(workspaceFile, 'utf8'), 'FULL RESULT BODY\n');
+  assert.match(task.error, /full text remains at/);
+  assert.ok(task.error.includes(workspaceFile), task.error);
+  assert.equal(fs.readFileSync(path.join(DATA_DIR, 'test-bin', 'ebusy-count.txt'), 'utf8').trim(), '6');
+  assert.equal(String(task.error).includes('summary only'), false);
 });
 
 function ensureDirectoriesForAgyTest() {

@@ -2867,11 +2867,143 @@ function settleWorkerTimeout(child, taskId, runningTask, phaseTracker) {
   );
 }
 
+const AGY_RESULT_MOVE_ATTEMPTS = 6;
+const AGY_RESULT_MOVE_PAUSE_MS = 20;
+
+function agyRegularResultFile(filePath) {
+  try {
+    const stat = fs.lstatSync(filePath);
+    if (!stat.isFile() || stat.isSymbolicLink()) return null;
+    return stat;
+  } catch (error) {
+    if (error.code === 'ENOENT') return null;
+    throw error;
+  }
+}
+
+function renameWithBriefRetry(from, to) {
+  let lastError = null;
+  for (let tryIndex = 0; tryIndex < AGY_RESULT_MOVE_ATTEMPTS; tryIndex += 1) {
+    try {
+      fs.renameSync(from, to);
+      return null;
+    } catch (error) {
+      lastError = error;
+      if (tryIndex < AGY_RESULT_MOVE_ATTEMPTS - 1) pauseBriefly(AGY_RESULT_MOVE_PAUSE_MS);
+    }
+  }
+  return lastError;
+}
+
+function agyKeptResultPath(taskId, attempt, index) {
+  const suffix = index === 0 ? '' : `-${index}`;
+  return path.join(taskWorkspacePath(taskId), `${taskId}.result.kept-attempt-${attempt}${suffix}.md`);
+}
+
+// 重試前把上一棒留在成果路徑上的一般檔移進這次工作資料夾，改名後就不是這一棒的成果。不刪。
+function parkAgyLeftoverResult(taskId, attempt) {
+  fs.mkdirSync(taskWorkspacePath(taskId), { recursive: true });
+  const sources = [workspaceResultFile(taskId), artifactResultPath(taskId)];
+  const kept = [];
+  const errors = [];
+  let index = 0;
+  for (const from of sources) {
+    let stat = null;
+    try {
+      stat = agyRegularResultFile(from);
+    } catch (error) {
+      errors.push({ from, error });
+      continue;
+    }
+    if (!stat) continue;
+    let dest = null;
+    while (index <= 100) {
+      const candidate = agyKeptResultPath(taskId, attempt, index);
+      index += 1;
+      if (!fs.existsSync(candidate) && path.resolve(candidate) !== path.resolve(from)) {
+        dest = candidate;
+        break;
+      }
+    }
+    if (!dest) {
+      const error = new Error('too many kept agy result names');
+      error.code = 'EEXIST';
+      errors.push({ from, error });
+      continue;
+    }
+    const error = renameWithBriefRetry(from, dest);
+    if (error) errors.push({ from, error });
+    else kept.push(dest);
+  }
+  return { kept, errors };
+}
+
+// 這一棒有寫工作資料夾的成果檔，才搬進 data/artifacts。沒寫檔與搬失敗分開回。
+function adoptAgyWorkspaceResult(taskId) {
+  const from = workspaceResultFile(taskId);
+  const to = artifactResultPath(taskId);
+  let stat = null;
+  try {
+    stat = agyRegularResultFile(from);
+  } catch (error) {
+    return { wroteFile: true, moved: false, keptAt: from, error };
+  }
+  if (!stat) return { wroteFile: false, moved: false, keptAt: null, error: null };
+  try {
+    fs.mkdirSync(path.dirname(to), { recursive: true });
+  } catch (error) {
+    return { wroteFile: true, moved: false, keptAt: from, error };
+  }
+  const error = renameWithBriefRetry(from, to);
+  if (error) return { wroteFile: true, moved: false, keptAt: from, error };
+  return { wroteFile: true, moved: true, keptAt: to, error: null };
+}
+
+function agyMoveFailureReason(error, keptAt) {
+  const code = error && (error.code || error.message) ? (error.code || error.message) : 'unknown';
+  return `agy result file could not be moved into artifacts (${code}); full text remains at ${keptAt}`;
+}
+
+function failAgyBeforeSpawn(task, attempt, reason) {
+  appendProgressText(task.id, reason);
+  const failedTask = updateTaskStatus(task, 'failed', {
+    error: reason,
+    retry_count: Math.max(0, attempt - 1),
+  });
+  onTaskSettled(failedTask);
+}
+
 async function spawnAgyWorker(task, attempt = 1) {
   try {
     if (process.platform === 'win32') await ensureWinKillTree();
   } catch (error) {
     logStderr('win-kill-tree warmup failed', error);
+  }
+  if (attempt > 1) {
+    let parked = null;
+    try {
+      parked = parkAgyLeftoverResult(task.id, attempt - 1);
+    } catch (error) {
+      failAgyBeforeSpawn(
+        task,
+        attempt,
+        `agy could not set aside the previous result before retry (${error.code || error.message}); full text remains at ${workspaceResultFile(task.id)}`,
+      );
+      return;
+    }
+    if (parked.errors.length) {
+      const sample = parked.errors[0].error;
+      const where = parked.errors.map((item) => item.from).join('; ');
+      failAgyBeforeSpawn(
+        task,
+        attempt,
+        `agy could not set aside the previous result before retry (${sample && (sample.code || sample.message) || 'unknown'}); full text remains at ${where}`,
+      );
+      return;
+    }
+    for (const kept of parked.kept) {
+      appendProgressText(task.id, `AGY previous result kept in workspace: ${kept}`);
+    }
   }
   ensureDirectories();
   const agyCmd = process.env.AGY_CMD || 'agy';
@@ -2937,19 +3069,7 @@ async function spawnAgyWorker(task, attempt = 1) {
       return;
     }
     const currentTask = readTaskSafely(task.id, 'agy worker close') || runningTask;
-    if (!spawnError && code === 0) {
-      workspaceResultAdopted(task.id);
-    }
     const artifactPath = artifactResultPath(task.id);
-
-    // 工作資料夾裡的成果先收全文。沒有檔時，才用 stdout 補成 artifact。
-    if (!spawnError && code === 0 && !fs.existsSync(artifactPath) && stdout.trim()) {
-      try {
-        fs.writeFileSync(artifactPath, `${stdout.trim()}\n`, 'utf8');
-      } catch (err) {
-        logStderr('failed to write agy fallback artifact', err);
-      }
-    }
 
     let failureReason = null;
     if (spawnError) {
@@ -2958,8 +3078,24 @@ async function spawnAgyWorker(task, attempt = 1) {
       const exitReason = code === null ? `signal ${signal || 'unknown'}` : `code ${code}`;
       const tail = stderr.trim().slice(-1000) || stdout.trim().slice(-1000);
       failureReason = `AGY exited with ${exitReason}: ${tail || 'no stderr or stdout output'}`;
-    } else if (!fs.existsSync(artifactPath)) {
-      failureReason = 'headless agy exited 0 with no output and no artifact';
+    } else {
+      const adopted = adoptAgyWorkspaceResult(task.id);
+      if (adopted.wroteFile && !adopted.moved) {
+        // 檔在，但搬不進成果區。這不是「沒寫檔」，不能改拿 stdout 的 DONE 摘要交差。
+        failureReason = agyMoveFailureReason(adopted.error, adopted.keptAt);
+        appendProgressText(task.id, failureReason);
+      } else if (!adopted.wroteFile && !fs.existsSync(artifactPath)) {
+        if (stdout.trim()) {
+          try {
+            fs.writeFileSync(artifactPath, `${stdout.trim()}\n`, 'utf8');
+          } catch (err) {
+            logStderr('failed to write agy fallback artifact', err);
+          }
+        }
+        if (!fs.existsSync(artifactPath)) {
+          failureReason = 'headless agy exited 0 with no output and no artifact';
+        }
+      }
     }
 
     if (!failureReason) {
