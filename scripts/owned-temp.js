@@ -34,18 +34,8 @@ function removeOwnedTempDir(dir, prefix) {
     if (!new RegExp(`^${escaped}[A-Za-z0-9]{6}$`).test(rel)) {
       return report('name');
     }
-    let cursor = tmpRoot;
-    for (;;) {
-      const ancestor = fs.lstatSync(cursor);
-      if (ancestor.isSymbolicLink()) {
-        return report('link');
-      }
-      const parent = path.dirname(cursor);
-      if (parent === cursor) {
-        break;
-      }
-      cursor = parent;
-    }
+    // 暫存夾本身的上層可以是連結（macOS 的 /var、搬到別顆碟的 TEMP）。
+    // 要刪的那一個只能是暫存夾的直屬資料夾，而且自己不能是連結，下面會查。
     let stat;
     try {
       stat = fs.lstatSync(resolved);

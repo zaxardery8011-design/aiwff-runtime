@@ -19,6 +19,7 @@
 
 - 在這個專案裡跑過 `npm test` 的人。舊版有機會把 `data/` 整個清掉。
 - 用 Telegram 或真 Claude 任務、而且回答會帶出你平常 Claude 人設或 hook 的人。這版預設不再帶那些內容。若你就是要帶上自己的全域設定，設 `AIWFF_CLAUDE_USER_SETTINGS=1`（設定會再次跟著送出，hook 也會跑）。
+- 用 `apiKeyHelper`（設定檔裡跑一支指令拿金鑰）登入 Claude 的人。這版預設不讀使用者設定，那支指令不會跑，任務會失敗並顯示 `Not logged in · Please run /login`。要照用，請設 `AIWFF_CLAUDE_USER_SETTINGS=1`。
 - 要真 Claude 寫結果檔的人。沒設 `AIWFF_CLAUDE_ALLOWED_TOOLS` 時，預設改成 `acceptEdits`，會自動接受改檔。也可以在 `.env` 設 `AIWFF_CLAUDE_ALLOWED_TOOLS=Write`，只放行 Write。Claude Code 需 2.1.317 或更新，真 worker 才會啟動。這道寫入邊界擋不住一般命令、MCP、hook。
 
 ### 舊使用者怎麼確認自己的資料還在

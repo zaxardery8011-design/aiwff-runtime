@@ -1296,7 +1296,15 @@ function parkWorkspaceResult(taskId) {
     fs.renameSync(from, to);
     return;
   }
-  fs.rmSync(from, { force: true });
+  // 兩邊都有檔時改名留著，不刪：看不出哪一份比較完整，刪了就找不回來。
+  for (let index = 1; index <= 100; index += 1) {
+    const kept = path.join(taskWorkspacePath(taskId), `${taskId}.result.kept-resume-${index}.md`);
+    if (fs.existsSync(kept)) continue;
+    fs.renameSync(from, kept);
+    appendProgressText(taskId, `Previous result kept in workspace: ${kept}`);
+    return;
+  }
+  throw new Error('too many kept resume results');
 }
 
 // 真 Claude 在工作資料夾裡寫得出檔；成果先落在 cwd，這裡搬進 data/artifacts。
@@ -2208,7 +2216,8 @@ function inspectClaudeVersion(cmd) {
       message: `不開啟真 worker：讀不到 claude --version（${error && error.code ? error.code : 'error'}）。需要 Claude Code 2.1.317 或更新。`,
     };
   }
-  claudeVersionCache.set(cmd, result);
+  // 只記過關的結果。沒過的不記：使用者升級後，下一張任務或續跑就要重新檢查，不用重開 runtime。
+  if (result.ok) claudeVersionCache.set(cmd, result);
   return result;
 }
 
@@ -2262,6 +2271,23 @@ async function spawnClaudeWorker(task, attempt = 1) {
     if (process.platform === 'win32') await ensureWinKillTree();
   } catch (error) {
     logStderr('win-kill-tree warmup failed', error);
+  }
+  // 自動重試前，上一棒寫到一半的成果先改名留在工作資料夾。
+  // 不移開的話，這一棒安靜結束也會被當成做完，交出去的是上一棒的半成品。
+  if (attempt > 1) {
+    const parked = parkAgyLeftoverResult(task.id, attempt - 1);
+    if (parked.errors.length) {
+      const { from, error } = parked.errors[0];
+      failAgyBeforeSpawn(
+        task,
+        attempt,
+        `claude could not set aside the previous result before retry (${(error && (error.code || error.message)) || 'unknown'}); full text remains at ${from}`,
+      );
+      return;
+    }
+    for (const kept of parked.kept) {
+      appendProgressText(task.id, `Previous result kept in workspace: ${kept}`);
+    }
   }
   ensureDirectories();
   const claudeCmd = process.env.CLAUDE_CMD || 'claude';
