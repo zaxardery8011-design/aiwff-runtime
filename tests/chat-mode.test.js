@@ -478,38 +478,46 @@ function chatTempNames() {
 }
 
 test('five claude chats leave no new temp dir on success, failure, and timeout, and spare a sibling', async () => {
-  const sibling = path.join(os.tmpdir(), 'aiwff-chat-KEEPME');
-  fs.mkdirSync(sibling, { recursive: true });
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), 'aiwff-chat-mode-keep-'));
+  const sibling = fs.mkdtempSync(path.join(os.tmpdir(), 'aiwff-chat-'));
+  const nested = path.join(parent, 'aiwff-chat-KEEPME');
+  fs.mkdirSync(nested);
+  fs.writeFileSync(path.join(nested, 'keep.txt'), 'keep\n');
   fs.writeFileSync(path.join(sibling, 'keep.txt'), 'keep\n');
-  const before = new Set(chatTempNames());
-  process.env.AIWFF_MODE = 'both';
-  process.env.MOCK_WORKER = '';
-  process.env.ENABLE_REAL_CLAUDE_WORKER = '1';
+  try {
+    const before = new Set(chatTempNames());
+    process.env.AIWFF_MODE = 'both';
+    process.env.MOCK_WORKER = '';
+    process.env.ENABLE_REAL_CLAUDE_WORKER = '1';
 
-  async function say(name, script, text) {
-    process.env.CLAUDE_CMD = writeFakeClaude(name, script);
-    return request(port, 'POST', '/api/chat', { headers: AUTH, payload: { text } });
+    async function say(name, script, text) {
+      process.env.CLAUDE_CMD = writeFakeClaude(name, script);
+      return request(port, 'POST', '/api/chat', { headers: AUTH, payload: { text } });
+    }
+
+    const first = await say('five-ok-1', captureChatClaude(path.join(BIN_DIR, 'five-ok-1.json')), '第一句');
+    assert.equal(first.status, 200, first.raw);
+    assert.equal(first.json.reply, '假 claude 的回答：你好！');
+    const second = await say('five-ok-2', captureChatClaude(path.join(BIN_DIR, 'five-ok-2.json')), '第二句');
+    assert.equal(second.status, 200, second.raw);
+    assert.equal(second.json.reply, '假 claude 的回答：你好！');
+    const failed = await say('five-fail', FAILING_CLAUDE, '第三句');
+    assert.equal(failed.status, 502, failed.raw);
+    const timed = await say('five-hang', HANGING_CLAUDE, '第四句');
+    assert.equal(timed.status, 502, timed.raw);
+    assert.equal(timed.json.code, 'chat_timeout');
+    const fifth = await say('five-ok-3', captureChatClaude(path.join(BIN_DIR, 'five-ok-3.json')), '第五句');
+    assert.equal(fifth.status, 200, fifth.raw);
+    assert.equal(fifth.json.reply, '假 claude 的回答：你好！');
+
+    const added = chatTempNames().filter((name) => !before.has(name));
+    assert.deepEqual(added, [], `new chat dirs: ${added.join(',')}`);
+    assert.equal(fs.readFileSync(path.join(sibling, 'keep.txt'), 'utf8'), 'keep\n');
+    assert.equal(fs.readFileSync(path.join(nested, 'keep.txt'), 'utf8'), 'keep\n');
+  } finally {
+    fs.rmSync(sibling, { recursive: true, force: true });
+    fs.rmSync(parent, { recursive: true, force: true });
   }
-
-  const first = await say('five-ok-1', captureChatClaude(path.join(BIN_DIR, 'five-ok-1.json')), '第一句');
-  assert.equal(first.status, 200, first.raw);
-  assert.equal(first.json.reply, '假 claude 的回答：你好！');
-  const second = await say('five-ok-2', captureChatClaude(path.join(BIN_DIR, 'five-ok-2.json')), '第二句');
-  assert.equal(second.status, 200, second.raw);
-  assert.equal(second.json.reply, '假 claude 的回答：你好！');
-  const failed = await say('five-fail', FAILING_CLAUDE, '第三句');
-  assert.equal(failed.status, 502, failed.raw);
-  const timed = await say('five-hang', HANGING_CLAUDE, '第四句');
-  assert.equal(timed.status, 502, timed.raw);
-  assert.equal(timed.json.code, 'chat_timeout');
-  const fifth = await say('five-ok-3', captureChatClaude(path.join(BIN_DIR, 'five-ok-3.json')), '第五句');
-  assert.equal(fifth.status, 200, fifth.raw);
-  assert.equal(fifth.json.reply, '假 claude 的回答：你好！');
-
-  const added = chatTempNames().filter((name) => !before.has(name));
-  assert.deepEqual(added, [], `new chat dirs: ${added.join(',')}`);
-  assert.equal(fs.readFileSync(path.join(sibling, 'keep.txt'), 'utf8'), 'keep\n');
-  fs.rmSync(sibling, { recursive: true, force: true });
 });
 
 test('Claude 聊天逾時：到時間就回 chat_timeout，不會一直掛著（假 CLI 不回）', async () => {

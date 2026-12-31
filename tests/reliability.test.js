@@ -2477,6 +2477,129 @@ test('agy provider: long prompt goes to a workspace file, not the command line',
   fs.rmSync(workerCwd, { recursive: true, force: true });
 });
 
+function findCsc() {
+  const windowsDir = process.env.WINDIR || process.env.SystemRoot || 'C:\\Windows';
+  const candidates = [
+    path.join(windowsDir, 'Microsoft.NET', 'Framework64', 'v4.0.30319', 'csc.exe'),
+    path.join(windowsDir, 'Microsoft.NET', 'Framework', 'v4.0.30319', 'csc.exe'),
+  ];
+  return candidates.find((candidate) => fs.existsSync(candidate)) || '';
+}
+
+function fakeAgyProgram(mode) {
+  const writeStdout = mode === 'stdout'
+    ? "process.stdout.write('STDOUT BODY ONLY\\n');"
+    : (mode === 'done' ? "process.stdout.write('DONE: summary only\\n');" : '');
+  const writeFile = mode === 'stdout'
+    ? ''
+    : `fs.mkdirSync(path.dirname(to), { recursive: true });
+fs.writeFileSync(to, 'FULL RESULT BODY\\n');`;
+  return `#!/usr/bin/env node
+const fs = require('fs');
+const path = require('path');
+const prompt = fs.readFileSync(path.join(process.cwd(), 'AGY_PROMPT.md'), 'utf8');
+const marker = '\\u7D50\\u679C\\u8ACB\\u5BEB\\u5230: ';
+const at = prompt.indexOf(marker);
+if (at < 0) process.exit(3);
+const rest = prompt.slice(at + marker.length);
+const nl = rest.search(/\\r|\\n/);
+const to = (nl < 0 ? rest : rest.slice(0, nl)).trim();
+${writeFile}
+${writeStdout}
+`;
+}
+
+function fakeAgyCSharp(mode) {
+  const writeStdout = mode === 'stdout'
+    ? 'Console.Write("STDOUT BODY ONLY\\n");'
+    : (mode === 'done' ? 'Console.Write("DONE: summary only\\n");' : '');
+  const writeFile = mode === 'stdout'
+    ? ''
+    : `var parent = Path.GetDirectoryName(target);
+    if (!string.IsNullOrEmpty(parent)) Directory.CreateDirectory(parent);
+    File.WriteAllText(target, "FULL RESULT BODY\\n", new System.Text.UTF8Encoding(false));`;
+  return `using System;
+using System.IO;
+class FakeAgy {
+  static int Main() {
+    var prompt = File.ReadAllText(Path.Combine(Directory.GetCurrentDirectory(), "AGY_PROMPT.md"), new System.Text.UTF8Encoding(false));
+    var marker = "\\u7D50\\u679C\\u8ACB\\u5BEB\\u5230: ";
+    var at = prompt.IndexOf(marker);
+    if (at < 0) return 3;
+    var rest = prompt.Substring(at + marker.Length);
+    var nl = rest.IndexOfAny(new char[] { '\\r', '\\n' });
+    var target = (nl < 0 ? rest : rest.Substring(0, nl)).Trim();
+    ${writeFile}
+    ${writeStdout}
+    return 0;
+  }
+}
+`;
+}
+
+function writeFakeAgy(name, mode) {
+  const binDir = path.join(DATA_DIR, 'test-bin', name);
+  fs.mkdirSync(binDir, { recursive: true });
+  if (process.platform === 'win32') {
+    const source = path.join(binDir, 'fake-agy.cs');
+    const exe = path.join(binDir, 'fake-agy.exe');
+    fs.writeFileSync(source, fakeAgyCSharp(mode));
+    const csc = findCsc();
+    assert.ok(csc, 'csc.exe not found');
+    const compiled = spawnSync(csc, ['/nologo', '/optimize+', '/target:exe', `/out:${exe}`, source], { encoding: 'utf8' });
+    assert.equal(compiled.status, 0, `${compiled.stdout || ''}\n${compiled.stderr || ''}`);
+    return exe;
+  }
+  const script = path.join(binDir, 'fake-agy');
+  fs.writeFileSync(script, fakeAgyProgram(mode));
+  fs.chmodSync(script, 0o755);
+  return script;
+}
+
+async function runFakeAgy(mode) {
+  resetDataDir();
+  const agyCmd = writeFakeAgy(`agy-${mode}`, mode);
+  const runtime = await startDaemon({
+    MOCK_WORKER: '',
+    AIWFF_WORKER_PROVIDER: 'agy',
+    AGY_CMD: agyCmd,
+    MAX_TASK_RETRIES: '0',
+    RETRY_BACKOFF_MS: '10',
+  });
+  try {
+    const created = await requestJson(runtime.port, 'POST', '/api/tasks', {
+      title: `agy ${mode}`,
+      instruction: 'write the workspace result',
+      timeout_sec: 30,
+    }, AUTH_HEADERS);
+    const task = await waitForTaskStatus(runtime.port, created.id, ['done', 'failed', 'blocked'], 30000);
+    const artifactPath = path.join(DATA_DIR, 'artifacts', `${created.id}.result.md`);
+    const artifact = fs.existsSync(artifactPath) ? fs.readFileSync(artifactPath, 'utf8') : '';
+    return { task, artifact, stderr: runtime.logs.stderr };
+  } finally {
+    await stopDaemon(runtime.daemon);
+  }
+}
+
+test('agy keeps the workspace result when the process prints nothing', async () => {
+  const { task, artifact, stderr } = await runFakeAgy('silent');
+  assert.equal(task.status, 'done', `${task.error || ''}\n${stderr.slice(-500)}`);
+  assert.equal(artifact, 'FULL RESULT BODY\n');
+});
+
+test('agy keeps the workspace result when stdout is only a DONE summary', async () => {
+  const { task, artifact, stderr } = await runFakeAgy('done');
+  assert.equal(task.status, 'done', `${task.error || ''}\n${stderr.slice(-500)}`);
+  assert.equal(artifact, 'FULL RESULT BODY\n');
+  assert.equal(artifact.includes('summary only'), false);
+});
+
+test('agy stdout becomes the artifact when no result file is written', async () => {
+  const { task, artifact, stderr } = await runFakeAgy('stdout');
+  assert.equal(task.status, 'done', `${task.error || ''}\n${stderr.slice(-500)}`);
+  assert.equal(artifact, 'STDOUT BODY ONLY\n');
+});
+
 function ensureDirectoriesForAgyTest() {
   agentModule.ensureDirectories();
 }

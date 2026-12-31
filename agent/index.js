@@ -2937,9 +2937,12 @@ async function spawnAgyWorker(task, attempt = 1) {
       return;
     }
     const currentTask = readTaskSafely(task.id, 'agy worker close') || runningTask;
+    if (!spawnError && code === 0) {
+      workspaceResultAdopted(task.id);
+    }
     const artifactPath = artifactResultPath(task.id);
 
-    // agy 有時只把答案印在 stdout、沒自己寫檔；exit 0 時用 stdout 補成 artifact。
+    // 工作資料夾裡的成果先收全文。沒有檔時，才用 stdout 補成 artifact。
     if (!spawnError && code === 0 && !fs.existsSync(artifactPath) && stdout.trim()) {
       try {
         fs.writeFileSync(artifactPath, `${stdout.trim()}\n`, 'utf8');
