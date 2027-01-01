@@ -2155,11 +2155,11 @@ let claudeSpawnsOpen = true;
 
 // 一張任務同時只有一個啟動擁有者。名額在寫 running 之前拿。
 // 上一輪還在等版本、工人還沒開：新的一輪接手，並立刻清掉舊的開工前計時器。
-// 工人已經開了就維持原規則，這輪拿不到名額，呼叫端什麼都不寫。
+// 工人還活著才拿不到名額。判斷要跟續跑用同一把尺（liveWorkerPid）：工人已退出、但它留下的
+// 子行程還握著輸出管道時 close 不會來，續跑已回 202，這裡再擋，任務就永遠停在 pending。
 function holdClaudeLaunch(taskId) {
-  if (liveWorkers.has(taskId)) return null;
+  if (liveWorkerPid(taskId)) return null;
   const current = claudeLaunchTokens.get(taskId);
-  if (current && current.started) return null;
   if (current && current.timer) clearTimeout(current.timer);
   const token = Symbol('claude-launch');
   claudeLaunchTokens.set(taskId, { token, timer: null, started: false });
