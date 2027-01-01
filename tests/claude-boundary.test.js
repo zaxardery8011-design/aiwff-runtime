@@ -83,17 +83,103 @@ async function startDaemon(env) {
       await sleep(100);
     }
   }
-  stopDaemon(daemon);
+  await stopDaemon(daemon);
   throw new Error(`daemon health timed out: ${logs.stderr.slice(-400)}`);
 }
 
-function stopDaemon(daemon) {
-  if (!daemon || !daemon.pid) return;
-  if (process.platform === 'win32') {
-    spawnSync('taskkill', ['/PID', String(daemon.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
-    return;
+const teardownFailures = [];
+
+function noteTeardownFailure(pid, taskName, reason) {
+  const line = `teardown failure pid=${pid} task=${taskName} reason=${reason}`;
+  process.stderr.write(`${line}\n`);
+  teardownFailures.push({ pid, taskName, reason, line });
+}
+
+function hasExited(daemon) {
+  return !daemon || daemon.exitCode !== null || daemon.signalCode !== null;
+}
+
+function waitForDaemonExit(daemon, ms) {
+  if (hasExited(daemon)) return Promise.resolve(true);
+  return new Promise((resolve) => {
+    let timer = null;
+    let settled = false;
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      timer = null;
+      daemon.removeListener('exit', onExit);
+      resolve(value);
+    };
+    const onExit = () => finish(true);
+    timer = setTimeout(() => finish(false), ms);
+    daemon.once('exit', onExit);
+    if (hasExited(daemon)) finish(true);
+  });
+}
+
+function taskkillDetail(result) {
+  const parts = [];
+  if (result.error) parts.push(result.error.code || result.error.message);
+  if (result.status === null || result.status === undefined) parts.push('status null');
+  else if (result.status !== 0) parts.push(`status ${result.status}`);
+  const errText = String(result.stderr || '').trim();
+  if (errText) parts.push(errText.slice(0, 200));
+  return parts.join(' ') || 'ok';
+}
+
+// 只對這支測試自己 spawn 的 daemon 送訊號。總期限：SIGTERM 後 5 秒 SIGKILL，再 5 秒仍在就記失敗並返回。
+async function stopDaemon(daemon) {
+  if (!daemon || !daemon.pid || hasExited(daemon)) return;
+  let sigkillTimer = null;
+  try {
+    if (process.platform === 'win32') {
+      const result = spawnSync('taskkill', ['/PID', String(daemon.pid), '/T', '/F'], {
+        windowsHide: true,
+        stdio: 'pipe',
+        timeout: 5000,
+        encoding: 'utf8',
+      });
+      const detail = taskkillDetail(result);
+      const taskkillFailed = Boolean(result.error) || result.status !== 0;
+      if (hasExited(daemon)) return;
+      const exited = await waitForDaemonExit(daemon, 5000);
+      if (exited) return;
+      noteTeardownFailure(
+        daemon.pid,
+        'daemon',
+        taskkillFailed ? `taskkill ${detail}; still alive` : 'still alive after taskkill',
+      );
+      return;
+    }
+    let signalError = '';
+    try {
+      daemon.kill('SIGTERM');
+    } catch (error) {
+      if (error && error.code === 'ESRCH') return;
+      signalError = (error && (error.code || error.message)) || 'SIGTERM failed';
+    }
+    if (hasExited(daemon)) return;
+    let sigkillError = '';
+    sigkillTimer = setTimeout(() => {
+      try {
+        daemon.kill('SIGKILL');
+      } catch (error) {
+        sigkillError = (error && (error.code || error.message)) || 'SIGKILL failed';
+      }
+    }, 5000);
+    const exited = await waitForDaemonExit(daemon, 10000);
+    if (!exited) {
+      const tail = 'still alive 5s after SIGKILL';
+      let reason = tail;
+      if (sigkillError) reason = `${sigkillError}; ${tail}`;
+      if (signalError) reason = `${signalError}; ${reason}`;
+      noteTeardownFailure(daemon.pid, 'daemon', reason);
+    }
+  } finally {
+    if (sigkillTimer) clearTimeout(sigkillTimer);
   }
-  try { daemon.kill('SIGTERM'); } catch (_) {}
 }
 
 async function waitBlocked(port, taskId, logs) {
@@ -171,7 +257,7 @@ test('claude 2.1.316 does not start a real worker and does not spawn --print', {
     assert.equal(fs.existsSync(fake.marker), false);
     assert.doesNotMatch(runtime.logs.stderr, /Claude spawn args=/);
   } finally {
-    stopDaemon(runtime.daemon);
+    await stopDaemon(runtime.daemon);
   }
 });
 
@@ -194,6 +280,12 @@ test('unreadable claude --version does not start a real worker', { timeout: 6000
     assert.equal(saved.last_error, '不開啟真 worker：讀不到 claude --version（結束碼 2）。需要 Claude Code 2.1.317 或更新，才擋得住工作資料夾以外的寫入。');
     assert.equal(fs.existsSync(fake.marker), false);
   } finally {
-    stopDaemon(runtime.daemon);
+    await stopDaemon(runtime.daemon);
   }
+});
+
+test.after(() => {
+  if (teardownFailures.length === 0) return;
+  const detail = teardownFailures.map((item) => item.line).join('\n');
+  assert.fail(`teardown failures:\n${detail}`);
 });

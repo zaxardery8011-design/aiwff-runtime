@@ -114,15 +114,147 @@ async function startDaemon(env = {}) {
   return { daemon, logs, port };
 }
 
+const teardownFailures = [];
+
+function noteTeardownFailure(pid, taskName, reason) {
+  const line = `teardown failure pid=${pid} task=${taskName} reason=${reason}`;
+  process.stderr.write(`${line}\n`);
+  teardownFailures.push({ pid, taskName, reason, line });
+}
+
+function daemonHasExited(daemon) {
+  return !daemon || daemon.exitCode != null || daemon.signalCode != null;
+}
+
+// WORKER.pid 的號碼只做存在探測（signal 0）。不對這個號碼送終止訊號；它可能已經被別的行程重用。
+const seenReadFailureKeys = [];
+
+function noteReadFailure(pid, taskName, reason) {
+  const key = `${taskName}\0${reason}`;
+  if (seenReadFailureKeys.indexOf(key) !== -1) return;
+  seenReadFailureKeys.push(key);
+  noteTeardownFailure(pid, taskName, reason);
+}
+
+function snapshotWorkerPids(recordInvalid) {
+  const workspacesDir = path.join(DATA_DIR, 'workspaces');
+  let names;
+  try {
+    names = fs.readdirSync(workspacesDir);
+  } catch (error) {
+    if (error && error.code === 'ENOENT') return [];
+    const code = (error && error.code) || (error && error.message) || 'read error';
+    noteReadFailure('?', workspacesDir, `readdir ${code}`);
+    return [];
+  }
+  const found = [];
+  for (const name of names) {
+    const pidFile = path.join(workspacesDir, name, 'WORKER.pid');
+    let text;
+    try {
+      text = fs.readFileSync(pidFile, 'utf8');
+    } catch (error) {
+      if (error && error.code === 'ENOENT') continue;
+      const code = (error && error.code) || (error && error.message) || 'read error';
+      noteReadFailure('?', name, `read ${code}`);
+      continue;
+    }
+    const pid = Number(String(text).trim());
+    if (!Number.isInteger(pid) || pid <= 0) {
+      if (recordInvalid) {
+        noteTeardownFailure(String(text).trim() || '?', name, 'pid file is not a positive integer');
+      }
+      continue;
+    }
+    found.push({ pid, taskName: name });
+  }
+  return found;
+}
+
+function mergeWorkerEntries(before, after) {
+  const merged = [];
+  const seen = [];
+  const groups = [before, after];
+  for (let groupIndex = 0; groupIndex < groups.length; groupIndex += 1) {
+    const group = groups[groupIndex];
+    for (let index = 0; index < group.length; index += 1) {
+      const entry = group[index];
+      const key = `${entry.taskName}\0${entry.pid}`;
+      if (seen.indexOf(key) !== -1) continue;
+      seen.push(key);
+      merged.push(entry);
+    }
+  }
+  return merged;
+}
+
+async function waitWorkerPidsGone(entries) {
+  const pending = entries.slice();
+  const deadline = Date.now() + 10000;
+  while (pending.length > 0 && Date.now() < deadline) {
+    for (let index = pending.length - 1; index >= 0; index -= 1) {
+      const entry = pending[index];
+      try {
+        process.kill(entry.pid, 0);
+      } catch (error) {
+        const code = error && error.code;
+        if (code === 'ESRCH') {
+          pending.splice(index, 1);
+          continue;
+        }
+        noteTeardownFailure(entry.pid, entry.taskName, code || (error && error.message) || 'kill probe failed');
+        pending.splice(index, 1);
+      }
+    }
+    if (pending.length > 0) await sleep(50);
+  }
+  for (const entry of pending) {
+    noteTeardownFailure(entry.pid, entry.taskName, 'timeout');
+  }
+}
+
 async function stopDaemon(daemon) {
-  if (!daemon || daemon.exitCode != null) {
-    return;
+  const beforeStop = snapshotWorkerPids(false);
+  if (!daemonHasExited(daemon)) {
+    try {
+      daemon.kill();
+    } catch (error) {
+      if (!(error && error.code === 'ESRCH')) {
+        noteTeardownFailure(
+          daemon && daemon.pid ? daemon.pid : '?',
+          'daemon',
+          (error && (error.code || error.message)) || 'daemon kill failed',
+        );
+      }
+    }
+    const deadline = Date.now() + 5000;
+    while (!daemonHasExited(daemon) && Date.now() < deadline) {
+      await sleep(50);
+    }
+    if (!daemonHasExited(daemon)) {
+      let sigkillError = '';
+      try {
+        daemon.kill('SIGKILL');
+      } catch (error) {
+        sigkillError = (error && (error.code || error.message)) || 'SIGKILL failed';
+      }
+      const killDeadline = Date.now() + 5000;
+      while (!daemonHasExited(daemon) && Date.now() < killDeadline) {
+        await sleep(50);
+      }
+      if (!daemonHasExited(daemon)) {
+        noteTeardownFailure(
+          daemon && daemon.pid ? daemon.pid : '?',
+          'daemon',
+          sigkillError
+            ? `${sigkillError}; daemon timeout after SIGKILL`
+            : 'daemon timeout after SIGKILL',
+        );
+      }
+    }
   }
-  daemon.kill();
-  const deadline = Date.now() + 3000;
-  while (daemon.exitCode == null && Date.now() < deadline) {
-    await sleep(50);
-  }
+  const afterStop = snapshotWorkerPids(true);
+  await waitWorkerPidsGone(mergeWorkerEntries(beforeStop, afterStop));
 }
 
 async function waitForHealth(port, daemon) {
@@ -2768,3 +2900,9 @@ for (const status of [400, 401, 404, 408, 429, 503]) {
     }
   });
 }
+
+test.after(() => {
+  if (teardownFailures.length === 0) return;
+  const detail = teardownFailures.map((item) => item.line).join('\n');
+  assert.fail(`teardown failures:\n${detail}`);
+});
