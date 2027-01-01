@@ -98,6 +98,11 @@ process.stdin.on('end', () => {
   const out = path.basename(process.cwd()) + '.result.md';
   if (mode === 'half' && n === 1) { fs.writeFileSync(out, 'HALF'); console.error('boom'); process.exit(1); }
   if (mode === 'half') process.exit(0);
+  if (mode === 'leftover' && n === 1) {
+    require('child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 15000)'], { stdio: ['ignore', 'inherit', 'inherit'], detached: true, windowsHide: true }).unref();
+    setInterval(() => {}, 1000000);
+    return;
+  }
   fs.writeFileSync(out, 'FULL'); console.log('DONE: ok');
 });`);
   const win = process.platform === 'win32';
@@ -427,6 +432,22 @@ test('launch owner: leaving running with the version probe still hanging is not 
     await sleep(50);
   }
   assert.equal(fs.existsSync(path.join(dir, 'runs')), false);
+}));
+
+test('launch owner: resume starts a worker even if a leftover child still holds the old output pipe', { timeout: 30000 }, () => withDaemon(async ({ port, put, dir, readTask }) => {
+  put('mode', 'leftover');
+  const created = await request(port, 'POST', '/api/tasks', { title: 't', instruction: 'i', timeout_sec: 2 });
+  assert.equal(created.status, 201);
+  const id = created.body.id;
+  await waitUntil(() => readTask(id).blocked_reason === 'timeout');
+  let resumed;
+  for (const end = Date.now() + 5000; Date.now() < end; await sleep(100)) {
+    resumed = await request(port, 'POST', `/api/tasks/${id}/resume`, { answer: ROUND2_ANSWER });
+    if (resumed.status !== 409) break;
+  }
+  assert.equal(resumed.status, 202);
+  await waitUntil(() => readTask(id).status === 'done');
+  assert.equal(fs.readFileSync(path.join(dir, 'runs'), 'utf8'), 'xx');
 }));
 
 // 把目標路徑換成資料夾，製造真的 EISDIR。收尾只改名，不刪。
